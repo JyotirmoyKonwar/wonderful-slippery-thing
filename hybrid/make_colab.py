@@ -38,7 +38,8 @@ Both branches' outputs are added together. A CPU probe showed that TF-IDF alone 
 
 **Before running:** `Runtime → Change runtime type → T4 GPU`, then `Runtime → Run all`.
 
-Expected time on a T4 is about 1–1.5 h for 3 epochs (an estimate; the step timer prints a real ETA).
+On a T4 the first output line should read `amp=torch.float16`. The step log prints s/step and a real ETA after 50 steps.
+If you stop training early, the best dev checkpoint so far is already saved: skip the train cell and run the evaluation cells.
 Results are saved to Google Drive if you allow the mount, so a disconnect doesn't lose the checkpoint.
 """),
     code("!nvidia-smi --query-gpu=name,memory.total --format=csv"),
@@ -91,13 +92,15 @@ Both use the official timing/GFLOPs procedure (profiler, 10 repetitions, batch s
     code('''
 import json, glob, os
 BASE_F1 = {"Vulnerability": 0.939, "MAT": 0.881, "Average": 0.910}
-r = json.load(open(f"{OUT}/results.json"))
-print(f"best dev mean F1 {r['best_dev_mean_f1']:.4f}   thresholds {r['thresholds']}\\n")
+b = json.load(open(f"{OUT}/best.json"))
+print(f"checkpoint step {b['step']}  dev mean F1 {b['dev']['Average']['f1']:.4f}  thresholds {b['thresholds']}\\n")
+evals = sorted(glob.glob(f"{OUT}/eval_*.json"))
+test = json.load(open(evals[0]))["f1"]  # same predictions in both padding modes
 print(f"{'public test':14s}{'P':>7s}{'R':>7s}{'F1':>7s}{'base':>7s}{'delta':>8s}")
-for k, m in r["test"].items():
+for k, m in test.items():
     print(f"{k:14s}{m['precision']:7.3f}{m['recall']:7.3f}{m['f1']:7.3f}{BASE_F1[k]:7.3f}{m['f1']-BASE_F1[k]:+8.3f}")
 print()
-for f in sorted(glob.glob(f"{OUT}/eval_*.json")):
+for f in evals:
     e = json.load(open(f))
     print(f"{os.path.basename(f):24s} runtime {e['runtime_s']:7.2f}s  GFLOPs {e['gflops']:>12,.0f}  "
           f"score {e['score']:.4f}")

@@ -135,8 +135,13 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = None
     if device.type == "cuda":
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        # Native bf16 needs Ampere (sm80+). On a T4 (sm75) is_bf16_supported() is True only via
+        # slow emulation, which skips the tensor cores, so use fp16 there.
+        native_bf16 = torch.cuda.get_device_capability()[0] >= 8
+        amp_dtype = torch.bfloat16 if native_bf16 else torch.float16
     print(f"device={device} amp={amp_dtype}")
+    os.makedirs(a.out, exist_ok=True)
+    json.dump({"args": vars(a)}, open(os.path.join(a.out, "config.json"), "w"), indent=2)
 
     # ---------------- data ----------------
     ds = load_dataset("NLBSE/nlbse27-code-comment-classification")

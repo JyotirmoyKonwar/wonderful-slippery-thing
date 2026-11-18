@@ -42,10 +42,26 @@ def main():
     ap.add_argument("--bs", type=int, default=600)
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--test_sample", type=int, default=0)
+    # Only used when the run has neither results.json nor config.json (older, stopped runs).
+    ap.add_argument("--encoder", default="huggingface/CodeBERTa-small-v1")
+    ap.add_argument("--layers", type=int, default=0)
+    ap.add_argument("--max_len", type=int, default=512)
     a = ap.parse_args()
 
-    cfg = json.load(open(os.path.join(a.run, "results.json")))
-    targs, thr = cfg["args"], cfg["thresholds"]
+    # Works for finished runs and for runs stopped mid-training: the best dev checkpoint
+    # (model.pt) and its thresholds (best.json) are saved at every improvement.
+    targs = {"encoder": a.encoder, "layers": a.layers, "max_len": a.max_len}
+    for name in ["results.json", "config.json"]:
+        path = os.path.join(a.run, name)
+        if os.path.exists(path):
+            targs = json.load(open(path))["args"]
+            break
+    else:
+        print(f"no results.json/config.json in run; using CLI settings {targs}")
+    best = json.load(open(os.path.join(a.run, "best.json")))
+    thr = best["thresholds"]
+    print(f"checkpoint from step {best['step']}, dev mean F1 {best['dev']['Average']['f1']:.4f}, "
+          f"thresholds {thr}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     ds = load_dataset("NLBSE/nlbse27-code-comment-classification")["test"]
