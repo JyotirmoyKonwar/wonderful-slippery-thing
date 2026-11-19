@@ -15,6 +15,7 @@ score = 0.6 × mean F1 + 0.2 × max((1000 − runtime_s) / 1000, 0) + 0.2 × max
 | **CodeT5-small** | 36M | **0.952** | 0.907 | 0.930 | **72.4** | **0.28M** | 0.558 | 0.186 | **0.181** | **0.925** | **+0.195** |
 | UniXcoder-base | 126M | 0.950 | **0.919** | **0.935** | 127.3 | 1.18M | 0.561 | 0.175 | 0.121 | 0.857 | +0.127 |
 | *CodeBERT baseline* | 125M | 0.939 | 0.881 | 0.910 | 192.1 | 2.67M | 0.546 | 0.162 | 0.022 | *0.730* | — |
+| CodeT5+ 770M (full FT) | 336M (encoder) | 0.931 | 0.902 | 0.916 | 398.4 | 3.57M | 0.550 | 0.120 | 0.000 | 0.670 | −0.060 |
 | CodeT5+ 770M (LoRA) | 343M (encoder) | 0.913 | 0.910 | 0.911 | 418.4 | 3.57M | 0.547 | 0.116 | 0.000 | 0.663 | −0.067 |
 | Qwen2.5-Coder-7B (QLoRA)\* | 7B | 0.692 | 0.796 | 0.744 | 906.5 | 11.57M | 0.446 | 0.019 | 0.000 | 0.465 | n/a |
 
@@ -64,6 +65,23 @@ Runtime 72.4 s · 277,999.9 GFLOPs · **score 0.9248**
 
 Runtime 127.3 s · 1,181,014.5 GFLOPs · **score 0.8566**
 
+### CodeT5+ 770M (full fine-tune) — `notebooks/codet5p-770m-ft.ipynb`
+- `Salesforce/codet5p-770m` encoder (fp32 weights, fp16 autocast) + mean pooling + MLP head; all 336M parameters trained.
+- Train 60,000 subsample (all MAT positives kept) / dev 6,000 · MAX_LEN 512 · 3 epochs (5,625 optimizer steps) · effective BS 32 · LR 2e-5 (head 1e-3) · MAT pos-weight 2.0 · grad checkpointing · early-stopping patience 4 (not triggered). Ran on Kaggle (T4).
+- Training time 203.7 min (about 2.1 s/step); best dev mean F1 **0.9289** (Vuln 0.9389, MAT 0.9189) at step 5148/5625. Vulnerability dev F1 was still rising at the end of training.
+- Dev-tuned thresholds: [0.47, 0.77].
+- The dev → test drop (0.929 → 0.916) is larger than for the full-data runs (about 0.003). The 6k dev split has only about 99 MAT positives, so dev scores are optimistic.
+
+| | Accuracy | Precision | Recall | F1 |
+|---|---|---|---|---|
+| Vulnerability | 0.955 | 0.931 | 0.931 | 0.931 |
+| MAT | 0.997 | 0.966 | 0.846 | 0.902 |
+| Average | 0.976 | 0.949 | 0.888 | 0.916 |
+
+Runtime 398.4 s (wall time of the prediction loop) · 3,574,974.2 GFLOPs (above the 3M cap, so the FLOPs term is 0) · **score 0.6702**
+
+Even with a perfect F1 of 1.0, this model's score would be at most 0.6 + 0.120 = 0.720, which is below the baseline's 0.730. Under this measurement setup, an encoder of this size cannot beat the baseline.
+
 ### CodeT5+ 770M (LoRA) — `notebooks/CodeT5plus_770M_LoRA_finetune_colab_run.ipynb`
 - `Salesforce/codet5p-770m` encoder (frozen fp32) + LoRA r=16 on q,k,v,o,wi,wo (8.13M trainable) + MLP head. LoRA was merged into the encoder for inference.
 - Train 60,000 subsample (all MAT positives kept) / dev 6,000 · MAX_LEN 512 · 2 epochs · effective BS 32 · LR 3e-4 (head 1e-3) · MAT pos-weight 2.0 · fp16.
@@ -98,11 +116,11 @@ Runtime 906.5 s (6k subset) · 11,567,300.5 GFLOPs (analytic estimate) · **scor
 1. **The score depends mostly on efficiency.** CodeT5-small beats the baseline by +0.195. Only about 0.012 of that comes from F1; most comes from the FLOPs term (+0.16).
 2. **MAT is where F1 improved.** MAT F1 went from 0.881 (baseline) to 0.907–0.919 because recall rose from 0.80 to 0.84–0.86. Vulnerability F1 improved by at most +0.013.
 3. **Every model's MAT recall stops at about 0.84–0.86, with precision about 0.99.** Dev MAT F1 stays at exactly the same value across many evaluations, and the chosen MAT threshold swings between 0.05 and 0.94 without changing F1. So MAT probabilities are almost all near 0 or 1, and about 15% of MAT positives are missed by every model. These should be checked for label noise, duplicates, or truncation past 512 tokens.
-4. **Large models are not competitive.** CodeT5+ 770M exceeds the FLOPs cap and does not beat the baseline on F1. Qwen 7B was trained with too little data and too short an input length to reach a useful F1.
+4. **Large models are not competitive.** CodeT5+ 770M exceeds the FLOPs cap, so its score is capped at about 0.72 even with perfect F1. Full fine-tuning did better than LoRA (mean F1 0.916 vs 0.911, Vuln +0.018, MAT −0.008), but both were trained on 60k samples and both remain below CodeT5-small and UniXcoder, which were trained on the full 193k. Qwen 7B was trained with too little data and too short an input length to reach a useful F1.
 
 ## Measurement caveats
 
 - **Padding:** the baseline pads every input to 512 tokens. Our notebooks use length-sorted batches with dynamic padding (mean about 200 tokens). This explains much of the FLOPs reduction; for example, UniXcoder is about the same size as CodeBERT but uses 2.3× fewer GFLOPs. If the official evaluation re-measures with fixed 512 padding, our efficiency terms will shrink.
-- **Runtime:** the baseline and the Kaggle notebooks (CodeT5-small, UniXcoder) time only the forward pass under the profiler. The Colab notebooks (CodeT5+, Qwen) time the whole prediction loop without the profiler. The baseline averages 10 repetitions; our runs use a single pass.
+- **Runtime:** the baseline and the Kaggle notebooks (CodeT5-small, UniXcoder) time only the forward pass under the profiler. The CodeT5+ notebooks (LoRA and full FT) and the Qwen notebook time the whole prediction loop without the profiler. The baseline averages 10 repetitions; our runs use a single pass.
 - **Thresholds:** the baseline uses a fixed 0.5. Our runs use per-task thresholds tuned on a dev split carved from `train`; the test split was never used for tuning.
-- **Dev splits differ:** 21,459 samples (Kaggle runs), 6,000 (CodeT5+), and 1,500 (Qwen). The smaller dev sets have few MAT positives, so their MAT F1 is noisy.
+- **Dev splits differ:** 21,459 samples (CodeT5-small, UniXcoder), 6,000 (both CodeT5+ runs), and 1,500 (Qwen). The smaller dev sets have few MAT positives, so their MAT F1 is noisy.
