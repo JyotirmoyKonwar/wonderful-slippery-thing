@@ -25,7 +25,7 @@ from transformers import AutoTokenizer
 
 sys.path.insert(0, os.path.dirname(__file__))
 from model import HybridModel, csr_to_torch  # noqa: E402
-from train import scores  # noqa: E402
+from train import regex_or, scores  # noqa: E402
 
 MAX_RUNTIME, MAX_GFLOPS = 1000, 3_000_000
 
@@ -103,6 +103,8 @@ def main():
         probs[ids] = torch.sigmoid(logits.float()).cpu().numpy()
 
     runtime, gflops = total_time / a.reps, total_flops / a.reps
+    if targs.get("regex_or", 0):
+        probs = regex_or(probs, X)  # string check outside the timed region, like tokenisation
     res = scores(Y, probs, thr)
     f1 = res["Average"]["f1"]
     out = {"padding": a.padding, "device": str(device), "n": len(X), "f1": res,

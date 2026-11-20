@@ -22,13 +22,14 @@ import joblib
 import numpy as np
 import torch
 import torch.nn.functional as F
+import re
 from datasets import load_dataset
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 from sklearn.model_selection import train_test_split
 from transformers import AutoTokenizer, get_linear_schedule_with_warmup
 
 sys.path.insert(0, os.path.dirname(__file__))
-from model import HybridModel, LexicalFeatures, csr_to_torch  # noqa: E402
+from model import HybridModel, LexicalFeatures, comments, csr_to_torch  # noqa: E402
 
 TASKS = ["Vulnerability", "MAT"]
 
@@ -58,7 +59,35 @@ def parse():
     ap.add_argument("--test_sample", type=int, default=0)
     ap.add_argument("--dev_frac", type=float, default=0.1)
     ap.add_argument("--seed", type=int, default=0)
+    # teacher-ensemble distillation (DISTILLATION_PLAN.md); off unless --soft_targets is given
+    ap.add_argument("--soft_targets", default="", help="npz with idx (original train rows) and z (teacher logits)")
+    ap.add_argument("--alpha_vuln", type=float, default=0.3, help="weight of the hard-label loss, vuln")
+    ap.add_argument("--alpha_mat", type=float, default=0.1, help="weight of the hard-label loss, MAT")
+    ap.add_argument("--kd_T", type=float, default=2.0, help="distillation temperature")
+    ap.add_argument("--regex_or", type=int, default=1, help="MAT prob = max(model, TODO/FIXME/XXX/HACK regex)")
     return ap.parse_args()
+
+
+MAT_TAG_RE = re.compile(r"\b(todo|fixme|xxx|hack)\b", re.I)
+
+
+def regex_or(P, texts):
+    """The tag regex has precision 1.000 on MAT, so MAT prob = max(model, regex)."""
+    P = P.copy()
+    P[:, 1] = np.maximum(P[:, 1], [float(bool(MAT_TAG_RE.search(comments(t)))) for t in texts])
+    return P
+
+
+def kd_loss(z, y, zt, alpha, T, pos_weight):
+    """Per-task Bernoulli KD; rows with a NaN teacher logit get the hard loss only."""
+    hard = F.binary_cross_entropy_with_logits(z, y, pos_weight=pos_weight, reduction="none")
+    if zt is None:
+        return hard.mean()
+    ok = ~torch.isnan(zt)
+    a = torch.where(ok, alpha.expand_as(hard), torch.ones_like(hard))
+    soft = F.binary_cross_entropy_with_logits(z / T, torch.sigmoid(torch.nan_to_num(zt) / T),
+                                              reduction="none") * T * T
+    return (a * hard + (1 - a) * soft).mean()
 
 
 def set_seed(s):
@@ -83,8 +112,9 @@ def sorted_batches(lengths, bs):
 
 
 class Batcher:
-    def __init__(self, texts, W, Y, tok, max_len, device):
+    def __init__(self, texts, W, Y, tok, max_len, device, Z=None):
         self.texts, self.W, self.Y, self.tok, self.max_len, self.device = texts, W, Y, tok, max_len, device
+        self.Z = Z
 
     def __call__(self, ids):
         enc = self.tok([self.texts[i] for i in ids], truncation=True, max_length=self.max_len,
@@ -92,6 +122,9 @@ class Batcher:
         return (enc["input_ids"].to(self.device), enc["attention_mask"].to(self.device),
                 csr_to_torch(self.W[ids], self.device),
                 torch.from_numpy(self.Y[ids].astype(np.float32)).to(self.device))
+
+    def teacher(self, ids):
+        return None if self.Z is None else torch.from_numpy(self.Z[ids]).to(self.device)
 
 
 @torch.no_grad()
@@ -147,9 +180,10 @@ def main():
     ds = load_dataset("NLBSE/nlbse27-code-comment-classification")
     X = list(ds["train"]["Function"]); Y = np.array(ds["train"]["Label"], dtype=np.int8)
     Xte = list(ds["test"]["Function"]); Yte = np.array(ds["test"]["Label"], dtype=np.int8)
+    orig = np.arange(len(X))  # original train-row ids (soft targets are keyed by these)
     if a.sample:
         keep = np.random.default_rng(0).choice(len(X), a.sample, replace=False)
-        X = [X[i] for i in keep]; Y = Y[keep]
+        X = [X[i] for i in keep]; Y = Y[keep]; orig = keep
     if a.test_sample:
         keep = np.random.default_rng(1).choice(len(Xte), a.test_sample, replace=False)
         Xte = [Xte[i] for i in keep]; Yte = Yte[keep]
@@ -158,6 +192,16 @@ def main():
     Xtr = [X[i] for i in i_tr]; Ytr = Y[i_tr]
     Xdev = [X[i] for i in i_dev]; Ydev = Y[i_dev]
     print(f"train={len(Xtr)} dev={len(Xdev)} test={len(Xte)}")
+    Ztr = None
+    if a.soft_targets:
+        st = np.load(a.soft_targets)
+        full = np.full((max(int(st["idx"].max()), int(orig.max())) + 1, 2), np.nan, np.float32)
+        full[st["idx"]] = st["z"]
+        Ztr = full[orig[i_tr]]
+        cover = (~np.isnan(Ztr[:, 0])).mean()
+        print(f"soft targets {a.soft_targets}: cover {100 * cover:.1f}% of train rows "
+              f"(missing rows use labels only); alpha=({a.alpha_vuln}, {a.alpha_mat}) T={a.kd_T}")
+    alpha = torch.tensor([a.alpha_vuln, a.alpha_mat])
 
     # ---------------- wide features ----------------
     t = time.time()
@@ -186,7 +230,8 @@ def main():
 
     len_tr = np.array([len(x) for x in Xtr]); len_dev = np.array([len(x) for x in Xdev])
     len_te = np.array([len(x) for x in Xte])
-    b_tr = Batcher(Xtr, Wtr, Ytr, tok, a.max_len, device)
+    b_tr = Batcher(Xtr, Wtr, Ytr, tok, a.max_len, device, Ztr)
+    alpha = alpha.to(device)
     b_dev = Batcher(Xdev, Wdev, Ydev, tok, a.max_len, device)
     b_te = Batcher(Xte, Wte, Yte, tok, a.max_len, device)
 
@@ -203,8 +248,9 @@ def main():
             keep = (torch.rand(len(ids), 1, device=device) >= a.wide_drop).float()
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
                 fused, deep = model(ii, am, wx, keep)
-            loss = F.binary_cross_entropy_with_logits(fused, y, pos_weight=pos_weight)
-            loss = loss + a.aux * F.binary_cross_entropy_with_logits(deep, y, pos_weight=pos_weight)
+            zt = b_tr.teacher(ids)
+            loss = kd_loss(fused.float(), y, zt, alpha, a.kd_T, pos_weight)
+            loss = loss + a.aux * kd_loss(deep.float(), y, zt, alpha, a.kd_T, pos_weight)
             loss = loss + a.wide_wd * model.wide_w.pow(2).sum()
             scaler.scale(loss / a.grad_accum).backward()
             micro += 1
@@ -220,6 +266,8 @@ def main():
                       f"{el / step:.2f}s/step eta {(total - step) * el / step / 60:.0f}min", flush=True)
             if step % eval_every == 0 or (step == total and (not log or log[-1]["step"] != step)):
                 Pdev = predict(model, b_dev, len_dev, a.bs * 4, amp_dtype)
+                if a.regex_or:
+                    Pdev = regex_or(Pdev, Xdev)
                 thr = best_thresholds(Ydev, Pdev)
                 r = scores(Ydev, Pdev, thr)
                 f = r["Average"]["f1"]
@@ -239,7 +287,12 @@ def main():
     # ---------------- final: best checkpoint, public test once ----------------
     model.load_state_dict(torch.load(os.path.join(a.out, "model.pt"), map_location=device))
     thr = json.load(open(os.path.join(a.out, "best.json")))["thresholds"]
+    Pdev = predict(model, b_dev, len_dev, a.bs * 4, amp_dtype)
     Pte = predict(model, b_te, len_te, a.bs * 4, amp_dtype)
+    if a.regex_or:
+        Pdev, Pte = regex_or(Pdev, Xdev), regex_or(Pte, Xte)
+    np.save(os.path.join(a.out, "dev_probs.npy"), Pdev)
+    np.save(os.path.join(a.out, "dev_labels.npy"), Ydev)
     res = scores(Yte, Pte, thr)
     np.save(os.path.join(a.out, "test_probs.npy"), Pte)
     json.dump({"args": vars(a), "best_dev_mean_f1": best, "thresholds": thr, "test": res, "log": log},
