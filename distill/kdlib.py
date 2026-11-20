@@ -41,6 +41,11 @@ MAX_RUNTIME, MAX_GFLOPS = 1000, 3_000_000
 REFERENCE = {"CodeT5-small (public test, dynamic padding)": 0.9248, "CodeBERT baseline": 0.7299}
 SEARCH_ROOTS = ["runs", "../runs", "/kaggle/working/runs", "/kaggle/input",
                 "/content/drive/MyDrive/nlbse27_runs", "/content/runs"]
+# kd_all / kd_bench_t4 set KD_RUNS_ROOT: every output goes there and only there is searched,
+# so smoke runs and real runs never see each other's files.
+RUNS_ROOT = os.environ.get("KD_RUNS_ROOT") or None
+if RUNS_ROOT:
+    SEARCH_ROOTS = [RUNS_ROOT]
 
 
 # ============================================================================ env
@@ -63,9 +68,14 @@ def setup(seed=0):
 
 
 def output_dir(run_name):
-    """Kaggle: /kaggle/working/runs; Colab: Drive if mountable, else /content/runs; local: runs/."""
-    if os.path.isdir("/kaggle/working"):
+    """KD_RUNS_ROOT if set; Kaggle: /kaggle/working/runs; Colab: Drive if mounted/mountable, else
+    /content/runs; local: runs/."""
+    if RUNS_ROOT:
+        base = RUNS_ROOT
+    elif os.path.isdir("/kaggle/working"):
         base = "/kaggle/working/runs"
+    elif os.path.isdir("/content/drive/MyDrive"):
+        base = "/content/drive/MyDrive/nlbse27_runs"
     elif os.path.isdir("/content"):
         base = "/content/runs"
         try:
@@ -95,6 +105,21 @@ def find_files(pattern, roots=None):
         if k not in seen:
             seen.add(k); uniq.append(p)
     return uniq
+
+
+def find_done(run_name, fname):
+    """Path of `fname` written by an earlier (possibly attached) run called `run_name`, else None."""
+    for p in find_files(fname):
+        if os.path.basename(os.path.dirname(p)) == run_name:
+            return p
+    return None
+
+
+def hardware():
+    import platform
+    import torch
+    gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+    return {"gpu": gpu, "cpu": platform.processor() or platform.machine(), "n_cpu": os.cpu_count()}
 
 
 def save_json(obj, path):
@@ -279,8 +304,10 @@ def n_layers(enc):
 
 
 def build_encoder(model_id):
-    from transformers import AutoModel, T5EncoderModel
-    return T5EncoderModel.from_pretrained(model_id) if is_t5(model_id) else AutoModel.from_pretrained(model_id)
+    """Hub id or a local save_pretrained() folder (e.g. a kd6 student's encoder/)."""
+    from transformers import AutoConfig, AutoModel, T5EncoderModel
+    t5 = (AutoConfig.from_pretrained(model_id).model_type == "t5") if os.path.isdir(model_id) else is_t5(model_id)
+    return T5EncoderModel.from_pretrained(model_id) if t5 else AutoModel.from_pretrained(model_id)
 
 
 def make_classifier(encoder, dropout=0.1):
@@ -734,7 +761,7 @@ def save_student_result(out, *, student, variant, seed, config, dev_probs, dev_l
         t["score_hidden_2x"] = composite(test_scores["Average"]["f1"], 2 * t["runtime_s"], 2 * t["gflops"])
     res = dict(student=student, variant=variant, seed=seed, config=config, thresholds=thresholds,
                dev=scores(np.asarray(dev_labels), np.asarray(dev_probs), thresholds), test=test_scores,
-               timing=timing)
+               timing=timing, hardware=hardware())
     save_json(res, f"{out}/student_result.json")
     print(f"[{student}/{variant}/seed{seed}] test mean F1 {test_scores['Average']['f1']:.4f} | " + " | ".join(
         f"{k}: {t['runtime_s']:.1f}s {t['gflops']:,.0f} GFLOPs score {t['score']:.4f}" for k, t in timing.items()))

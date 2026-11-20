@@ -18,6 +18,11 @@ earlier notebook's output with "Add data", it is found automatically under /kagg
     kd6_student_s3_codet5     GPU   S3/S4 truncated CodeT5-small + domain tokenizer, labels-only vs KD
     kd7_compare_students      CPU   paired bootstrap, composite score, decision table
 
+Or all at once on Colab, then re-time on a T4 (also writes distill/stages/kd*.py, which kd_all runs):
+
+    kd_all_colab              GPU   kd0 -> kd7 in one resumable notebook (outputs on Google Drive)
+    kd_bench_t4               T4    re-time every trained student on a T4, re-run kd7 on those numbers
+
 Every notebook has a `# SETTINGS` cell; SAMPLE/MAX_STEPS there are for smoke tests only.
 """
 
@@ -287,6 +292,7 @@ EPOCHS   = 10
 LR       = 3e-2
 BS       = 512
 SEED     = 0
+SKIP_DONE = True  # skip folds whose teacher file already exists
 SAMPLE   = 0      # smoke tests only (must match kd1)
 """),
     *lib_cells(("cheap/common.py",)),
@@ -299,6 +305,8 @@ D_dev = dense(Xdev)
 """),
     code("""
 for k in range(N_FOLDS):
+    if SKIP_DONE and K.find_done(f"kd_teacher_lexical_fold{k}", f"teacher_lexical_fold{k}.npz"):
+        print(f"fold {k}: already done, skipping"); continue
     out = K.output_dir(f"kd_teacher_lexical_fold{k}")
     tr_idx, ho_idx = d["idx_tr"][folds != k], d["idx_tr"][folds == k]
     Xtr_t, Xho_t = K.rows(d, tr_idx), K.rows(d, ho_idx)
@@ -451,6 +459,7 @@ EPOCHS, LR, BS = 10, 3e-2, 512
 REPS     = 10             # official timing repetitions
 INFER_BS = 4096
 SEED     = 0
+SKIP_DONE = True          # skip variants that already have a student_result.json
 SAMPLE, TEST_SAMPLE = 0, 0   # smoke tests only
 """),
     *lib_cells(("cheap/common.py",)),
@@ -482,8 +491,10 @@ if "kd" in VARIANTS:
     print(f"soft targets {st_path}: cover {100 * (~np.isnan(Ztr[:, 0])).mean():.1f}% of train rows")
 """),
     code("""
-import torch
+import torch, joblib
 for variant in VARIANTS:
+    if SKIP_DONE and K.find_done(f"kd_student_{STUDENT}_{variant}_seed{SEED}", "student_result.json"):
+        print(f"== {STUDENT} / {variant}: already done, skipping"); continue
     out = K.output_dir(f"kd_student_{STUDENT}_{variant}_seed{SEED}")
     print(f"\\n== {STUDENT} / {variant} ==")
     W, b, log = K.train_sparse_linear(Xtr, Ytr, Xd, Ydev, Ztr=Ztr if variant == "kd" else None, alpha=ALPHA, T=KD_T,
@@ -499,8 +510,10 @@ for variant in VARIANTS:
     display(K.score_table(res_te))
     tm = {"runtime_s": runtime, "gflops": gflops, "preprocessing_s": prep_s}
     torch.save({"W": W, "b": b, "thresholds": thr}, f"{out}/model.pt")
+    joblib.dump(fz, f"{out}/featurizer.joblib")   # for re-timing on the T4 (kd_bench_t4)
     K.save_student_result(out, student=STUDENT, variant=variant, seed=SEED,
-                          config=dict(alpha=ALPHA, T=KD_T, cwe=USE_CWE_FEATURES, soft_targets=st_path),
+                          config=dict(alpha=ALPHA, T=KD_T, cwe=USE_CWE_FEATURES, soft_targets=st_path,
+                                      code_max=CODE_MAX, infer_bs=INFER_BS),
                           dev_probs=Pdev, dev_labels=Ydev, thresholds=thr, test_scores=res_te,
                           timing={"dynamic": dict(tm), "max": dict(tm)})
 """),
@@ -534,6 +547,7 @@ SOFT_TARGETS = ""         # "" = find soft_targets.npz (kd3 output)
 EXTRA    = ""             # any other hybrid/train.py flag
 REPS     = 10
 SEED     = 0
+SKIP_DONE = True          # skip variants that already have a student_result.json
 SAMPLE, TEST_SAMPLE = 0, 0   # smoke tests only
 """),
     *lib_cells(("hybrid/model.py", "hybrid/train.py", "hybrid/evaluate.py")),
@@ -553,6 +567,8 @@ print("soft targets:", st_path)
 """),
     code("""
 for variant in VARIANTS:
+    if SKIP_DONE and K.find_done(f"kd_student_{STUDENT}_{variant}_seed{SEED}", "student_result.json"):
+        print(f"== {STUDENT} / {variant}: already done, skipping"); continue
     out = K.output_dir(f"kd_student_{STUDENT}_{variant}_seed{SEED}")
     kd = f"--soft_targets {st_path} --alpha_vuln {ALPHA[0]} --alpha_mat {ALPHA[1]} --kd_T {KD_T}" if variant == "kd" else ""
     smoke = f"--sample {SAMPLE} --test_sample {TEST_SAMPLE}" if SAMPLE else ""
@@ -608,6 +624,7 @@ LR, EMB_LR, HEAD_LR = 1e-4, 5e-4, 1e-3
 EVALS_PER_EPOCH = 4
 BENCH_BS, REPS = 64, 10
 SEED      = 0
+SKIP_DONE = True      # skip variants that already have a student_result.json
 SAMPLE, TEST_SAMPLE, MAX_STEPS = 0, 0, 0   # smoke tests only
 """),
     *lib_cells(),
@@ -657,6 +674,8 @@ def build_student():
 """),
     code("""
 for variant in VARIANTS:
+    if SKIP_DONE and K.find_done(f"kd_student_{STUDENT}_{variant}_seed{SEED}", "student_result.json"):
+        print(f"== {STUDENT} / {variant}: already done, skipping"); continue
     out = K.output_dir(f"kd_student_{STUDENT}_{variant}_seed{SEED}")
     print(f"\\n== {STUDENT} / {variant} ==")
     K.set_seed(SEED)
@@ -685,7 +704,7 @@ for variant in VARIANTS:
     K.save_student_result(out, student=STUDENT, variant=variant, seed=SEED,
                           config=dict(model_id=MODEL_ID, init_ckpt=INIT_CKPT, layers=LAYERS, domain_tok=DOMAIN_TOK,
                                       max_len=MAX_LEN, alpha=ALPHA, T=KD_T, soft_targets=st_path, epochs=EPOCHS,
-                                      normalize_whitespace=DOMAIN_TOK, regex_or=True),
+                                      normalize_whitespace=DOMAIN_TOK, regex_or=True, bench_bs=BENCH_BS),
                           dev_probs=Pdev, dev_labels=Ydev, thresholds=thr, test_scores=res_te, timing=timing)
     del model; gc.collect(); torch.cuda.empty_cache() if device.type == "cuda" else None
 """),
@@ -715,11 +734,12 @@ RESULT_FILES = []        # [] = find every student_result.json
 REFERENCE_SCORE = 0.9248 # CodeT5-small, public test, dynamic padding (RESULTS.md)
 P_MAX = 0.05
 N_BOOT = 2000
+OUT_NAME = "kd7_compare" # kd_bench_t4 uses "kd7_compare_t4"
 """),
     *lib_cells(),
     code("""
 R = []
-for p in RESULT_FILES or K.find_files("student_result.json"):
+for p in RESULT_FILES or [f for f in K.find_files("student_result.json") if "/kd_bench_t4_" not in f]:
     r = json.load(open(p)); r["dir"] = os.path.dirname(p); R.append(r)
 print(len(R), "results")
 tab = pd.DataFrame([{
@@ -763,9 +783,476 @@ agg["accepted"] = agg.kd_helps & agg.beats_ref_both_paddings
 display(agg.sort_values("score_dyn", ascending=False).round(4))
 acc = agg[agg.accepted]
 print("ACCEPTED:", acc.sort_values("score_dyn", ascending=False).index.tolist() or "none yet")
-K.save_json({"table": agg.reset_index().to_dict("records")}, f"{K.output_dir('kd7_compare')}/decision.json")
+K.save_json({"table": agg.reset_index().to_dict("records")}, f"{K.output_dir(OUT_NAME)}/decision.json")
 """),
 ]
+
+# ============================================================================ stage scripts
+# kd_all runs each kd notebook as a plain script in its own process (memory is freed between stages).
+# The script is the notebook's code cells; `KD_SETTINGS` (a Python dict literal) overrides SETTINGS.
+OVERRIDE = '''
+import os, ast as _ast
+for _k, _v in _ast.literal_eval(os.environ.get("KD_SETTINGS") or "{}").items():
+    assert _k in globals(), f"unknown setting {_k!r}"
+    globals()[_k] = _v
+    print(f"setting {_k} = {_v!r}")
+'''
+
+STAGE_NBS = {"kd0": kd0, "kd1": kd1, "kd2": kd2, "kd3": kd3, "kd4": kd4, "kd5": kd5, "kd6": kd6, "kd7": kd7}
+
+
+def to_script(name, cells):
+    parts = [f'"""{name}: generated from the {name} notebook by distill/make_notebooks.py. Do not edit.\n'
+             f'Run by kd_all; settings can be overridden with KD_SETTINGS="{{...}}"."""']
+    for c in cells:
+        src = "".join(c["source"])
+        if c["cell_type"] != "code" or src.startswith(("%%writefile", "!")):
+            continue
+        parts.append(src)
+        if src.startswith("# SETTINGS"):
+            parts.append(OVERRIDE.strip())
+    return "\n\n".join(parts) + "\n"
+
+
+def write_stages():
+    os.makedirs(os.path.join(HERE, "stages"), exist_ok=True)
+    for name, cells in STAGE_NBS.items():
+        with open(os.path.join(HERE, "stages", f"{name}.py"), "w") as f:
+            f.write(to_script(name, cells))
+    print("wrote distill/stages/kd0..kd7.py")
+
+
+ALL_SRC = ("cheap/common.py", "hybrid/model.py", "hybrid/train.py", "hybrid/evaluate.py")
+COLAB_DRIVE = code("""
+try:
+    from google.colab import drive
+    drive.mount("/content/drive")
+except ImportError:
+    print("not on Colab: set RUNS_ROOT to a local folder")
+""")
+
+
+def embed_text(rel, text):
+    return code(f"%%writefile {rel}\n" + text)
+
+
+def stage_cells():
+    return [embed_text(f"distill/stages/{n}.py", to_script(n, c)) for n, c in STAGE_NBS.items()]
+
+
+# ============================================================================ kd_all (Colab)
+kd_all = [
+    md("""
+# kd_all — the whole distillation pipeline in one notebook (Colab)
+
+Runs kd0 → kd7 in order, each stage as a separate Python process, so GPU and RAM are freed between
+stages. All outputs go to `RUNS_ROOT` on Google Drive.
+
+**Resuming.** If the runtime disconnects or runs out of time, reconnect and press *Run all* again.
+* Finished stages are skipped (marker files in `RUNS_ROOT/_stages`).
+* Inside a stage, finished teacher folds and student variants are skipped.
+* Teacher and S3/S4 training resumes from `last.pt`. S2 (`hybrid/train.py`) restarts the variant
+  that was running.
+
+Changing a stage's settings gives it a new marker, so it runs again. Finished folds and variants
+inside it are still skipped.
+
+**Order on the GPU.** kd0 gate → kd1 teachers → kd3 soft targets → GPU students (S2, S3, S4) → kd7.
+With `PARALLEL_CPU`, the CPU-only stages run beside the GPU stages: kd2 alongside kd1, and the S1
+variants alongside the GPU students. Their output goes to `RUNS_ROOT/_logs/*.log`.
+
+**Rough times on an A100** (from the T4 estimates; the first run tells you the real numbers):
+
+| Stage | T4 | A100 (guess) |
+|---|---|---|
+| kd0 gate | 5 min | 2 min |
+| kd1 teachers (4 jobs; 2 if the gate drops CodeT5-small) | 5.3 h (3.5 h) | 1.3–1.8 h |
+| kd2, kd4 (CPU, in parallel) | 0.5–1 h | hidden behind GPU stages |
+| kd3 | 2 min | 2 min |
+| S2 hybrid | 2.5 h | 0.6–0.9 h |
+| S3 + S4 | 3.9 h | 1–1.4 h |
+| **Total, one seed** | **~12 h** | **~3–4.5 h** |
+
+On an L4, expect roughly half the T4 time.
+
+⚠ **Runtimes and composite scores printed here are provisional.** They were measured on this
+GPU. Re-time every student on a T4 with `kd_bench_t4` before comparing them or reporting a
+number.
+
+**Before the first real run:** set `SMOKE = True` and run all cells (~10–15 min). That runs every
+stage on 3,000 rows into a separate folder. Then set it back to `False`.
+"""),
+    GPU, COLAB_DRIVE, PIP,
+    md("## Settings"),
+    code("""
+# SETTINGS
+SMOKE     = False   # True: tiny end-to-end check into RUNS_ROOT + "_smoke"
+RUNS_ROOT = "/content/drive/MyDrive/nlbse27_runs/kd"
+STAGES    = ["kd0", "kd1", "kd2", "kd3", "students", "kd7"]
+
+# kd0 needs the earlier full-data checkpoints (upload them to Drive). If either is missing, kd0 is
+# skipped and TEACHER_SET "auto" falls back to "all".
+UNIX_CKPT = "/content/drive/MyDrive/nlbse27_ckpts/unixcoder_base_len512/model.pt"
+T5S_CKPT  = "/content/drive/MyDrive/nlbse27_ckpts/codet5_small_len512/model.pt"
+TEACHER_SET = "auto"   # "auto" = follow kd0's gate | "all" = UniXcoder + CodeT5-small | "unixcoder"
+
+# (label, stage, settings): one entry per student configuration, run for every seed in SEEDS
+STUDENTS = [
+    ("S1_cwe",   "kd4", {"USE_CWE_FEATURES": True}),    # ⚠ CWE-style features need organiser approval
+    ("S1_nocwe", "kd4", {"USE_CWE_FEATURES": False}),
+    ("S2",       "kd5", {}),
+    ("S3",       "kd6", {"MAX_LEN": 512}),
+    ("S4",       "kd6", {"MAX_LEN": 256}),
+]
+SEEDS = [0]            # later, for the best two students: [0, 1, 2]
+
+PARALLEL_CPU  = True   # run kd2 and the S1 (kd4) jobs on the CPU while the GPU trains
+STOP_ON_ERROR = False  # students only: False = log the failure and carry on with the next student
+OVERRIDES = {}         # extra settings per stage, e.g. {"kd1": {"MICRO_BS": 16}, "kd6": {"INIT_CKPT": "..."}}
+"""),
+    md("## Code\nWritten from the repo by `python distill/make_notebooks.py`; edit it there, not here."),
+    code("import os\n" + "\n".join(f"os.makedirs({d!r}, exist_ok=True)"
+                                   for d in ["distill", "distill/stages", "cheap", "hybrid"])),
+    embed("distill/kdlib.py"), *[embed(p) for p in ALL_SRC], *stage_cells(),
+    md("## Runner"),
+    code('''
+import sys, json, time, hashlib, subprocess, threading
+
+SMOKE_SETTINGS = {   # tiny data, few steps: checks the pipeline, numbers mean nothing
+    "kd0": dict(SAMPLE=3000, MAX_LEN=64, RANDOM_INIT_OK=True),
+    "kd1": dict(SAMPLE=3000, MAX_LEN=64, MAX_STEPS=4, EVALS_PER_EPOCH=1),
+    "kd2": dict(SAMPLE=3000, EPOCHS=2, CODE_MAX=20000),
+    "kd3": dict(SAMPLE=3000),
+    "kd4": dict(SAMPLE=3000, TEST_SAMPLE=500, EPOCHS=2, CODE_MAX=20000, REPS=1),
+    "kd5": dict(SAMPLE=3000, TEST_SAMPLE=500, EPOCHS=1, MAX_LEN=64, REPS=1),
+    "kd6": dict(SAMPLE=3000, TEST_SAMPLE=500, MAX_STEPS=4, NEW_VOCAB=2000, EVALS_PER_EPOCH=1, REPS=1),
+    "kd7": dict(N_BOOT=200),
+}
+ROOT = RUNS_ROOT.rstrip("/") + ("_smoke" if SMOKE else "")
+os.environ["KD_RUNS_ROOT"] = ROOT          # every stage writes and searches only here
+MARKS, LOGS = f"{ROOT}/_stages", f"{ROOT}/_logs"
+os.makedirs(MARKS, exist_ok=True); os.makedirs(LOGS, exist_ok=True)
+print("outputs ->", ROOT)
+TIMES, FAILED = [], []
+_print_lock = threading.Lock()
+
+
+def settings_for(stage, extra=None):
+    s = dict(SMOKE_SETTINGS.get(stage, {}) if SMOKE else {})
+    s.update(OVERRIDES.get(stage, {}))
+    s.update(extra or {})
+    if SMOKE and stage == "kd6":          # keep S3/S4 apart with short inputs
+        s["MAX_LEN"] = s.get("MAX_LEN", 512) // 4
+    return s
+
+
+def run_stage(label, stage, settings, quiet=False, critical=True):
+    """Runs distill/stages/{stage}.py once; skipped if it already finished with these settings."""
+    key = f"{label}__" + hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
+    mark = f"{MARKS}/{key}.json"
+    if os.path.exists(mark):
+        with _print_lock:
+            print(f"[{label}] already done ({json.load(open(mark))['minutes']:.1f} min), skipping", flush=True)
+        return True
+    env = dict(os.environ, KD_SETTINGS=repr(settings), PYTHONUNBUFFERED="1", MPLBACKEND="Agg")
+    if quiet:                               # background CPU job: leave some cores for the GPU job
+        n = str(max(1, (os.cpu_count() or 2) // 2))
+        env.update(OMP_NUM_THREADS=n, MKL_NUM_THREADS=n, CUDA_VISIBLE_DEVICES="")
+    with _print_lock:
+        print(f"\\n[{label}] start {time.strftime('%H:%M:%S')} {settings}"
+              + (f" (background, log: {LOGS}/{label}.log)" if quiet else ""), flush=True)
+    t = time.time()
+    with open(f"{LOGS}/{label}.log", "a") as log:
+        log.write(f"\\n===== {time.ctime()} {settings}\\n")
+        p = subprocess.Popen([sys.executable, "-u", f"distill/stages/{stage}.py"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, env=env)
+        for line in p.stdout:
+            log.write(line)
+            if not quiet:
+                print(line, end="", flush=True)
+        ok = p.wait() == 0
+    minutes = (time.time() - t) / 60
+    TIMES.append(dict(stage=label, minutes=round(minutes, 1), ok=ok))
+    with _print_lock:
+        print(f"[{label}] {'done' if ok else 'FAILED'} in {minutes:.1f} min", flush=True)
+    if ok:
+        json.dump({"settings": repr(settings), "minutes": minutes, "finished": time.ctime()}, open(mark, "w"))
+        return True
+    FAILED.append(label)
+    if quiet or not critical:
+        tail = open(f"{LOGS}/{label}.log").read().splitlines()[-25:]
+        with _print_lock:
+            print(f"[{label}] last lines of the log:\\n" + "\\n".join(tail), flush=True)
+    if critical:
+        raise RuntimeError(f"stage {label} failed; see {LOGS}/{label}.log. Fix it and run all cells again.")
+    return False
+
+
+def in_background(jobs):
+    """Runs [(label, stage, settings), ...] one after another on the CPU, in a thread."""
+    def work():
+        for label, stage, settings in jobs:
+            try:
+                run_stage(label, stage, settings, quiet=True, critical=False)
+            except Exception as e:  # noqa: BLE001
+                FAILED.append(label); print(f"[{label}] error: {e}", flush=True)
+    th = threading.Thread(target=work, daemon=True); th.start()
+    return th
+'''),
+    md("## kd0 — gate: is CodeT5-small worth training as a second teacher?"),
+    code('''
+teachers = TEACHER_SET
+if "kd0" in STAGES:
+    have = all(os.path.exists(p) for p in (UNIX_CKPT, T5S_CKPT))
+    if have or SMOKE:
+        s = settings_for("kd0", {} if SMOKE else {"UNIX_CKPT": UNIX_CKPT, "T5S_CKPT": T5S_CKPT})
+        run_stage("kd0", "kd0", s)
+    else:
+        print("!! kd0 skipped: checkpoint(s) not found:", [p for p in (UNIX_CKPT, T5S_CKPT) if not os.path.exists(p)])
+if teachers == "auto":
+    gate = f"{ROOT}/kd0_ensemble_gate/gate.json"
+    if os.path.exists(gate):
+        g = json.load(open(gate)); teachers = "all" if g["decision"].startswith("ENSEMBLE") else "unixcoder"
+        print(f"gate: gain {g['gain']:+.4f} -> {g['decision']}")
+    else:
+        teachers = "all"; print("no gate result: training both teachers")
+JOBS = [("unixcoder", 0), ("unixcoder", 1)] + ([("codet5_small", 0), ("codet5_small", 1)] if teachers == "all" else [])
+print("teacher jobs:", JOBS)
+'''),
+    md("## kd1 + kd2 — cross-fitted teachers (GPU) and the lexical teacher (CPU, alongside)"),
+    code('''
+bg = None
+if "kd2" in STAGES:
+    if PARALLEL_CPU:
+        bg = in_background([("kd2", "kd2", settings_for("kd2"))])
+    else:
+        run_stage("kd2", "kd2", settings_for("kd2"))
+if "kd1" in STAGES:
+    run_stage("kd1", "kd1", settings_for("kd1", {"JOBS": JOBS}))
+if bg is not None:
+    print("waiting for kd2 ..."); bg.join()
+    assert "kd2" not in FAILED, f"kd2 failed; see {LOGS}/kd2.log"
+'''),
+    md("## kd3 — calibrate, stack, gate → soft targets"),
+    code('''
+if "kd3" in STAGES:
+    run_stage("kd3", "kd3", settings_for("kd3"))
+'''),
+    md("## Students (GPU ones in order; S1 on the CPU alongside)"),
+    code('''
+if "students" in STAGES:
+    cpu, gpu = [], []
+    for seed in SEEDS:
+        for label, stage, st in STUDENTS:
+            job = (f"{label}_seed{seed}", stage, settings_for(stage, {**st, "SEED": seed}))
+            (cpu if stage == "kd4" and PARALLEL_CPU else gpu).append(job)
+    bg = in_background(cpu) if cpu else None
+    for label, stage, s in gpu:
+        run_stage(label, stage, s, critical=STOP_ON_ERROR)
+    if bg is not None:
+        print("waiting for the S1 jobs ..."); bg.join()
+'''),
+    md("## kd7 — compare (provisional: timings from this GPU)"),
+    code('''
+if "kd7" in STAGES:
+    run_stage("kd7", "kd7", settings_for("kd7"), critical=False)
+    for f in os.listdir(MARKS):                      # kd7 is cheap: always re-run it next time
+        if f.startswith("kd7__"):
+            os.remove(f"{MARKS}/{f}")
+display(pd.DataFrame(TIMES)) if "pd" in globals() else print(TIMES)
+json.dump(TIMES, open(f"{LOGS}/times_{time.strftime('%Y%m%d_%H%M%S')}.json", "w"), indent=1)
+print("FAILED:", FAILED or "none")
+print("Next: open kd_bench_t4 on a T4 runtime and re-time every student.")
+'''),
+]
+
+# ============================================================================ kd_bench_t4
+kd_bench_t4 = [
+    md("""
+# kd_bench_t4 — re-time every student on a T4
+
+Training on a faster GPU (kd_all on an A100/L4) doesn't change F1, but it changes runtime, which is
+20% of the score. This notebook reloads every trained student and measures it again, the same way,
+on a **T4**. That gives one hardware baseline for every student. kd7's comparison is then re-run on
+these numbers.
+
+For each `student_result.json` found under `RUNS_ROOT`:
+* **S1** (linear): `featurizer.joblib` + `model.pt`; the model runs on this VM's CPU (as in kd4).
+* **S2** (hybrid): the run folder is copied, then `hybrid/evaluate.py` runs for both paddings.
+* **S3/S4** (CodeT5-small students): `encoder/`, `tokenizer/`, `head.pt`.
+
+Test F1 is recomputed too, with fp16 here instead of bf16, using the thresholds chosen on dev
+during training. Dev predictions are copied from training for kd7's bootstrap.
+
+Results go to `RUNS_ROOT/kd_bench_t4_<run>/student_result.json`. The comparison goes to
+`RUNS_ROOT/kd7_compare_t4/decision.json`. Training outputs are not changed.
+
+**Where to run:** a Colab **T4** runtime with the same Drive (simplest). On Kaggle (T4), attach the
+`RUNS_ROOT` folder as a dataset and set `RUNS_ROOT = ""`; outputs then go to `/kaggle/working/runs`.
+
+**Runtime:** about 5–10 min per GPU student (2 paddings × 10 reps on 30,655 functions) and ~5 min
+per S1 variant. That's about 30–60 min for one seed of every student.
+"""),
+    GPU, COLAB_DRIVE, PIP,
+    md("## Settings"),
+    code("""
+# SETTINGS
+RUNS_ROOT  = "/content/drive/MyDrive/nlbse27_runs/kd"   # kd_all's RUNS_ROOT; "" = search the usual places
+ONLY       = []        # substrings of student names to re-time, e.g. ["S3", "S4"]; [] = all
+REPS       = 10        # same as training-time timing
+REQUIRE_T4 = True      # stop if this isn't a T4
+SKIP_DONE  = True      # skip students already re-timed
+TEST_SAMPLE = 0        # smoke tests only
+"""),
+    code("""
+import os
+if RUNS_ROOT:
+    os.environ["KD_RUNS_ROOT"] = RUNS_ROOT   # read when kdlib is imported below
+"""),
+    md("## Code\nWritten from the repo by `python distill/make_notebooks.py`; edit it there, not here."),
+    code("import os\n" + "\n".join(f"os.makedirs({d!r}, exist_ok=True)"
+                                   for d in ["distill", "distill/stages", "cheap", "hybrid"])),
+    embed("distill/kdlib.py"), *[embed(p) for p in ALL_SRC], embed_text("distill/stages/kd7.py", to_script("kd7", kd7)),
+    code('''
+import sys, json, time, gc, shutil, subprocess, importlib
+sys.path.insert(0, "distill"); sys.path.insert(0, "cheap")
+import numpy as np, pandas as pd, torch, joblib
+import kdlib as K
+import common as CH          # also needed to unpickle S1's featurizer
+importlib.reload(K)
+try:
+    display
+except NameError:
+    display = print
+
+device, amp = K.setup(0)
+gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
+if "T4" not in gpu:
+    msg = f"this runtime has GPU '{gpu}', not a T4"
+    if REQUIRE_T4:
+        raise SystemError(msg + ": switch the runtime type to T4 (or set REQUIRE_T4 = False)")
+    print("!!", msg)
+print("hardware:", K.hardware())
+'''),
+    md("## Find the trained students"),
+    code('''
+src = [p for p in K.find_files("student_result.json")
+       if not os.path.basename(os.path.dirname(p)).startswith(("kd_bench_t4", "kd7"))]
+R = []
+for p in src:
+    r = json.load(open(p)); r["dir"] = os.path.dirname(p); r["run"] = os.path.basename(r["dir"])
+    if not ONLY or any(o in r["student"] for o in ONLY):
+        R.append(r)
+print(len(R), "students to re-time:")
+for r in R:
+    print(f"  {r['run']}  (trained on {r.get('hardware', {}).get('gpu')})")
+
+_data = {}
+def test_texts(normalize):
+    if normalize not in _data:
+        d = K.load_data(sample=1000, test_sample=TEST_SAMPLE, normalize=normalize)   # only the test split is used
+        _data[normalize] = (d["Xte"], d["Yte"])
+    return _data[normalize]
+'''),
+    md("## Re-time"),
+    code('''
+def bench_s1(r, out):
+    cfg = r["config"]; X, Y = test_texts(False)
+    fz = joblib.load(f"{r['dir']}/featurizer.joblib")
+    m = torch.load(f"{r['dir']}/model.pt", weights_only=False)
+    W, b = m["W"], m["b"]
+    def dense(texts):
+        D = np.array([K.mat_dense(t) for t in texts], np.float32)
+        return np.hstack([D, CH.hand_feature_matrix(texts)]) if cfg.get("cwe") else D
+    t = time.time(); Xte = fz.transform(X, dense(X)); prep = time.time() - t
+    bs = cfg.get("infer_bs", 4096)
+    batches = [Xte[s:s + bs] for s in range(0, Xte.shape[0], bs)]
+    P, rt, gf = CH.timed_predict(lambda Xb: torch.sigmoid(K.csr_to_torch(Xb) @ W + b).numpy(), batches, reps=REPS)
+    gf = max(gf, 2 * 2 * Xte.nnz / 1e9)
+    tm = {"runtime_s": rt, "gflops": gf, "preprocessing_s": prep}
+    return K.scores(Y, K.regex_or(P, X), r["thresholds"]), {"dynamic": dict(tm), "max": dict(tm)}
+
+
+def bench_s2(r, out):
+    work = f"{out}/run"
+    if not os.path.exists(f"{work}/model.pt"):
+        shutil.copytree(r["dir"], work, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("last.pt", "*.npy", "student_result.json", "eval_*.json"))
+    for padding in ["dynamic", "max"]:
+        cmd = [sys.executable, "hybrid/evaluate.py", "--run", work, "--padding", padding, "--reps", str(REPS)]
+        if TEST_SAMPLE:
+            cmd += ["--test_sample", str(TEST_SAMPLE)]
+        print("$", " ".join(cmd), flush=True)
+        subprocess.run(cmd, check=True)
+    dev = "cuda" if os.path.exists(f"{work}/eval_dynamic_cuda.json") else "cpu"
+    ev = {p: json.load(open(f"{work}/eval_{p}_{dev}.json")) for p in ["dynamic", "max"]}
+    timing = {p: {"runtime_s": ev[p]["runtime_s"], "gflops": ev[p]["gflops"], "preprocessing_s": ev[p]["tfidf_s"]}
+              for p in ev}
+    return ev["dynamic"]["f1"], timing
+
+
+def bench_s34(r, out):
+    cfg = r["config"]; X, Y = test_texts(bool(cfg.get("normalize_whitespace")))
+    model = K.make_classifier(K.build_encoder(f"{r['dir']}/encoder"))
+    model.head.load_state_dict(torch.load(f"{r['dir']}/head.pt", map_location="cpu"))
+    tok = K.load_tok(f"{r['dir']}/tokenizer")
+    model.to(device)
+    timing, P = {}, None
+    for padding in ["dynamic", "max"]:
+        Pp, rt, gf = K.benchmark_classifier(model, tok, X, cfg["max_len"], device, amp, padding,
+                                            cfg.get("bench_bs", 64), REPS)
+        timing[padding] = {"runtime_s": rt, "gflops": gf}
+        P = Pp if P is None else P
+        print(f"  {padding:7s} padding: {rt:.1f}s, {gf:,.0f} GFLOPs", flush=True)
+    del model; gc.collect(); torch.cuda.empty_cache() if device.type == "cuda" else None
+    return K.scores(Y, K.regex_or(P, X), r["thresholds"]), timing
+
+
+rows_, new_files = [], []
+for r in R:
+    name = "kd_bench_t4_" + r["run"].removeprefix("kd_student_")
+    done = K.find_done(name, "student_result.json")
+    if SKIP_DONE and done:
+        print(f"== {r['run']}: already re-timed"); new_files.append(done); continue
+    out = K.output_dir(name)
+    print(f"\\n== {r['run']} ==", flush=True)
+    s = r["student"]
+    fn = bench_s1 if s.startswith("S1") else bench_s2 if s.startswith("S2") else bench_s34
+    t = time.time()
+    try:
+        test_scores, timing = fn(r, out)
+    except Exception as e:  # noqa: BLE001
+        print(f"!! {r['run']} failed: {type(e).__name__}: {e}"); continue
+    res = K.save_student_result(out, student=s, variant=r["variant"], seed=r["seed"],
+                                config=dict(r["config"], source_run=r["dir"], trained_on=r.get("hardware")),
+                                dev_probs=np.load(f"{r['dir']}/dev_probs.npy"),
+                                dev_labels=np.load(f"{r['dir']}/dev_labels.npy"),
+                                thresholds=r["thresholds"], test_scores=test_scores, timing=timing)
+    new_files.append(f"{out}/student_result.json")
+    print(f"  re-timed in {(time.time() - t) / 60:.1f} min")
+'''),
+    md("## Training GPU vs T4"),
+    code('''
+cmp_ = []
+for p in new_files:
+    b = json.load(open(p)); a = json.load(open(os.path.join(b["config"]["source_run"], "student_result.json")))
+    cmp_.append(dict(student=b["student"], variant=b["variant"], seed=b["seed"],
+                     trained_on=(a.get("hardware") or {}).get("gpu"),
+                     test_f1_train_gpu=a["test"]["Average"]["f1"], test_f1_t4=b["test"]["Average"]["f1"],
+                     rt_dyn_train_gpu=a["timing"]["dynamic"]["runtime_s"], rt_dyn_t4=b["timing"]["dynamic"]["runtime_s"],
+                     rt_max_t4=b["timing"]["max"]["runtime_s"], gflops_dyn=b["timing"]["dynamic"]["gflops"],
+                     score_dyn_t4=b["timing"]["dynamic"]["score"], score_max_t4=b["timing"]["max"]["score"],
+                     score_hidden_t4=b["timing"]["dynamic"]["score_hidden_2x"]))
+display(pd.DataFrame(cmp_).sort_values("score_dyn_t4", ascending=False).round(4) if cmp_ else "nothing re-timed")
+'''),
+    md("## Decision on T4 numbers (kd7)"),
+    code('''
+env = dict(os.environ, KD_SETTINGS=repr({"RESULT_FILES": new_files, "OUT_NAME": "kd7_compare_t4"}),
+           PYTHONUNBUFFERED="1")
+subprocess.run([sys.executable, "-u", "distill/stages/kd7.py"], env=env, check=True)
+'''),
+]
+
 
 if __name__ == "__main__":
     save("kd0_ensemble_gate.ipynb", kd0)
@@ -776,3 +1263,6 @@ if __name__ == "__main__":
     save("kd5_student_s2_hybrid.ipynb", kd5)
     save("kd6_student_s3_codet5.ipynb", kd6)
     save("kd7_compare_students.ipynb", kd7)
+    write_stages()
+    save("kd_all_colab.ipynb", kd_all)
+    save("kd_bench_t4.ipynb", kd_bench_t4)
