@@ -1,5 +1,30 @@
+# OS
 .DS_Store
+
+# Environments
 .venv/
-runs/
+.env
+
+# Python
 __pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Data and run outputs
 data/
+runs/
+
+# Model artifacts / checkpoints
+*.pt
+*.pth
+*.bin
+*.ckpt
+*.safetensors
+*.joblib
+*.npy
+*.npz
+*.zip
+
+# Trained model directories (large)
+codet5_small_domaintok32k/
+students_for_bench/

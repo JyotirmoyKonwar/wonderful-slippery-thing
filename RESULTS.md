@@ -12,7 +12,8 @@ score = 0.6 × mean F1 + 0.2 × max((1000 − runtime_s) / 1000, 0) + 0.2 × max
 
 | Model | Params | Vuln F1 | MAT F1 | **Mean F1** | Runtime (s) | GFLOPs | F1 term | Runtime term | FLOPs term | **Score** | Δ vs baseline |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| **CodeT5-small** | 36M | **0.952** | 0.907 | 0.930 | **72.4** | **0.28M** | 0.558 | 0.186 | **0.181** | **0.925** | **+0.195** |
+| **CodeT5-small + domain tokenizer (32k)** | 35.5M | 0.946 | 0.932 | 0.939 | 44.2 | 0.17M | 0.563 | 0.191 | 0.188 | **0.943** | **+0.213** |
+| CodeT5-small | 36M | **0.952** | 0.907 | 0.930 | 72.4 | **0.28M** | 0.558 | 0.186 | **0.181** | 0.925 | +0.195 |
 | UniXcoder-base | 126M | 0.950 | **0.919** | **0.935** | 127.3 | 1.18M | 0.561 | 0.175 | 0.121 | 0.857 | +0.127 |
 | *CodeBERT baseline* | 125M | 0.939 | 0.881 | 0.910 | 192.1 | 2.67M | 0.546 | 0.162 | 0.022 | *0.730* | — |
 | CodeT5+ 770M (full FT) | 336M (encoder) | 0.931 | 0.902 | 0.916 | 398.4 | 3.57M | 0.550 | 0.120 | 0.000 | 0.670 | −0.060 |
@@ -21,7 +22,7 @@ score = 0.6 × mean F1 + 0.2 × max((1000 − runtime_s) / 1000, 0) + 0.2 × max
 
 \* Qwen was scored on a random 6,000-sample subset of the test split, so it is not directly comparable.
 
-**Current best submission candidate: CodeT5-small (score 0.925).** UniXcoder has the highest F1 (0.935), but F1 contributes little to the score compared with efficiency. Its +0.005 F1 is worth about +0.003 points, while CodeT5-small's lower compute is worth about +0.07.
+**Current best submission candidate: CodeT5-small with a domain-trained tokenizer (score 0.943).** It beats the original CodeT5-small (0.925) on both F1 (+0.009) and efficiency: runtime drops from 72.4 s to 44.2 s and GFLOPs drop by 37%. It also has the highest F1 of the CodeT5-small runs. UniXcoder has the highest F1 of the other models (0.935), but its score is 0.857.
 
 ## Per-model details
 
@@ -50,6 +51,22 @@ Runtime 192.1 s · 2,666,510 GFLOPs · **score 0.7299**
 | Average | 0.983 | 0.973 | 0.892 | 0.930 |
 
 Runtime 72.4 s · 277,999.9 GFLOPs · **score 0.9248**
+
+### CodeT5-small + domain tokenizer (32k) — `notebooks/codet5-small-domain-tokenizer-train_kaggle.ipynb`
+- Same encoder, head and training recipe as CodeT5-small above, with a new byte-level BPE tokenizer (32k vocab, min frequency 2) trained on the train portion only. Whitespace is normalized before tokenizing.
+- Embedding init is Fast Vocabulary Transfer: 13,002 tokens copied from the old vocab and 18,998 averaged from their old sub-pieces. Full fine-tune with `EMB_LR` 5e-4 for the embedding table (encoder LR 1e-4, head 1e-3) · 5 epochs · BS 32 · MAX_LEN 512 · fp16.
+- Params 35.5M (embedding 16.4M). Train 193,127 / dev 21,459 (same split as the other CodeT5-small run).
+- Tokenizer effect on dev: mean length 167.9 → 149.7 tokens (−10.8%), inputs over 512 tokens 2.0% → 0.3%.
+- Training time and best dev step are not in the saved notebook outputs. Best dev mean F1 **0.9337** (reloaded export; the original CodeT5-small was 0.9326).
+- Dev-tuned thresholds: [0.64, 0.94].
+
+| | Accuracy | Precision | Recall | F1 |
+|---|---|---|---|---|
+| Vulnerability | 0.965 | 0.953 | 0.940 | 0.946 |
+| MAT | 0.998 | 0.993 | 0.877 | 0.932 |
+| Average | 0.981 | 0.973 | 0.908 | 0.939 |
+
+Test: 30,655 functions, mean 149.7 tokens, 0.33% truncated · Runtime 44.2 s · 173,883.2 GFLOPs · **score 0.9429**
 
 ### UniXcoder-base — `notebooks/UniXcoder_finetune_kaggle_res.ipynb`
 - `microsoft/unixcoder-base` + mean pooling + MLP head; full fine-tune.
@@ -115,7 +132,7 @@ Runtime 906.5 s (6k subset) · 11,567,300.5 GFLOPs (analytic estimate) · **scor
 
 1. **The score depends mostly on efficiency.** CodeT5-small beats the baseline by +0.195. Only about 0.012 of that comes from F1; most comes from the FLOPs term (+0.16).
 2. **MAT is where F1 improved.** MAT F1 went from 0.881 (baseline) to 0.907–0.919 because recall rose from 0.80 to 0.84–0.86. Vulnerability F1 improved by at most +0.013.
-3. **Every model's MAT recall stops at about 0.84–0.86, with precision about 0.99.** Dev MAT F1 stays at exactly the same value across many evaluations, and the chosen MAT threshold swings between 0.05 and 0.94 without changing F1. So MAT probabilities are almost all near 0 or 1, and about 15% of MAT positives are missed by every model. These should be checked for label noise, duplicates, or truncation past 512 tokens.
+3. **Every model's MAT recall stops at about 0.84–0.88, with precision about 0.99.** The domain tokenizer run is the highest of these at 0.877 recall (MAT F1 0.932). Dev MAT F1 stays at exactly the same value across many evaluations, and the chosen MAT threshold swings between 0.05 and 0.94 without changing F1. So MAT probabilities are almost all near 0 or 1, and about 15% of MAT positives are missed by every model. These should be checked for label noise, duplicates, or truncation past 512 tokens.
 4. **Large models are not competitive.** CodeT5+ 770M exceeds the FLOPs cap, so its score is capped at about 0.72 even with perfect F1. Full fine-tuning did better than LoRA (mean F1 0.916 vs 0.911, Vuln +0.018, MAT −0.008), but both were trained on 60k samples and both remain below CodeT5-small and UniXcoder, which were trained on the full 193k. Qwen 7B was trained with too little data and too short an input length to reach a useful F1.
 
 ## Measurement caveats

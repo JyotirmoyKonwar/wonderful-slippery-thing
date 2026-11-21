@@ -1,6 +1,6 @@
 """Build the teacher-ensemble distillation notebooks (DISTILLATION_PLAN.md) into notebooks/kd*.ipynb.
 
-Each notebook embeds the current distill/kdlib.py (and cheap/common.py or hybrid/*.py where
+Each notebook embeds the current distill/kdlib.py (and distill/lexical.py or hybrid/*.py where
 needed) via %%writefile, so it runs on Kaggle/Colab without cloning the repo. Re-run after
 editing any of those files:
 
@@ -21,6 +21,7 @@ earlier notebook's output with "Add data", it is found automatically under /kagg
 Or all at once on Colab, then re-time on a T4 (also writes distill/stages/kd*.py, which kd_all runs):
 
     kd_all_colab              GPU   kd0 -> kd7 in one resumable notebook (outputs on Google Drive)
+    kd_all_server             GPU   the same on your own Linux GPU server (local disk, HF_TOKEN, GPU pick)
     kd_bench_t4               T4    re-time every trained student on a T4, re-run kd7 on those numbers
 
 Every notebook has a `# SETTINGS` cell; SAMPLE/MAX_STEPS there are for smoke tests only.
@@ -66,9 +67,8 @@ try:
 except NameError:
     display = print
 """
-    if "cheap/common.py" in extra:
-        imp += """sys.path.insert(0, "cheap")
-import common as CH   # cheap/common.py: LexicalFeaturizer, CWE-style hand features
+    if "distill/lexical.py" in extra:
+        imp += """import lexical as CH   # distill/lexical.py: LexicalFeaturizer, CWE-style hand features
 importlib.reload(CH)
 """
     cells.append(code(imp))
@@ -295,7 +295,7 @@ SEED     = 0
 SKIP_DONE = True  # skip folds whose teacher file already exists
 SAMPLE   = 0      # smoke tests only (must match kd1)
 """),
-    *lib_cells(("cheap/common.py",)),
+    *lib_cells(("distill/lexical.py",)),
     code("""
 d = K.load_data(sample=SAMPLE)
 folds = K.make_folds(d, N_FOLDS)
@@ -437,7 +437,7 @@ kd4 = [
 One sparse linear layer → 2 logits over TF-IDF + dense features, trained twice: on labels only and
 with distillation from `soft_targets.npz`. MAT = max(model, regex) at prediction.
 
-⚠ **`USE_CWE_FEATURES` needs organiser approval.** `cheap/common.py:hand_features()` is our own code,
+⚠ **`USE_CWE_FEATURES` needs organiser approval.** `distill/lexical.py:hand_features()` is our own code,
 but many of its counts check the same CWE patterns as the WeakSATD rules behind the vulnerability
 label (dangerous calls, `sizeof` on a pointer, unchecked allocations, double free, `switch` without
 `default`, `%n`). Run once with `True` and once with `False` so there's a fallback.
@@ -462,7 +462,7 @@ SEED     = 0
 SKIP_DONE = True          # skip variants that already have a student_result.json
 SAMPLE, TEST_SAMPLE = 0, 0   # smoke tests only
 """),
-    *lib_cells(("cheap/common.py",)),
+    *lib_cells(("distill/lexical.py",)),
     code("""
 STUDENT = "S1_linear" + ("_cwe" if USE_CWE_FEATURES else "")
 if USE_CWE_FEATURES:
@@ -822,7 +822,7 @@ def write_stages():
     print("wrote distill/stages/kd0..kd7.py")
 
 
-ALL_SRC = ("cheap/common.py", "hybrid/model.py", "hybrid/train.py", "hybrid/evaluate.py")
+ALL_SRC = ("distill/lexical.py", "hybrid/model.py", "hybrid/train.py", "hybrid/evaluate.py")
 COLAB_DRIVE = code("""
 try:
     from google.colab import drive
@@ -841,7 +841,7 @@ def stage_cells():
 
 
 # ============================================================================ kd_all (Colab)
-kd_all = [
+kd_all_head = [
     md("""
 # kd_all — the whole distillation pipeline in one notebook (Colab)
 
@@ -910,9 +910,13 @@ PARALLEL_CPU  = True   # run kd2 and the S1 (kd4) jobs on the CPU while the GPU 
 STOP_ON_ERROR = False  # students only: False = log the failure and carry on with the next student
 OVERRIDES = {}         # extra settings per stage, e.g. {"kd1": {"MICRO_BS": 16}, "kd6": {"INIT_CKPT": "..."}}
 """),
+]
+
+# shared by kd_all_colab and kd_all_server: code, runner, stages
+KD_ALL_BODY = [
     md("## Code\nWritten from the repo by `python distill/make_notebooks.py`; edit it there, not here."),
     code("import os\n" + "\n".join(f"os.makedirs({d!r}, exist_ok=True)"
-                                   for d in ["distill", "distill/stages", "cheap", "hybrid"])),
+                                   for d in ["distill", "distill/stages", "hybrid"])),
     embed("distill/kdlib.py"), *[embed(p) for p in ALL_SRC], *stage_cells(),
     md("## Runner"),
     code('''
@@ -1003,10 +1007,12 @@ def in_background(jobs):
     code('''
 teachers = TEACHER_SET
 if "kd0" in STAGES:
-    have = all(os.path.exists(p) for p in (UNIX_CKPT, T5S_CKPT))
+    have = all(p and os.path.exists(p) for p in (UNIX_CKPT, T5S_CKPT))
     if have or SMOKE:
         s = settings_for("kd0", {} if SMOKE else {"UNIX_CKPT": UNIX_CKPT, "T5S_CKPT": T5S_CKPT})
         run_stage("kd0", "kd0", s)
+    elif not (UNIX_CKPT or T5S_CKPT):
+        print("kd0 skipped: no earlier checkpoints set (kd3 still applies the same gate on the new teachers)")
     else:
         print("!! kd0 skipped: checkpoint(s) not found:", [p for p in (UNIX_CKPT, T5S_CKPT) if not os.path.exists(p)])
 if teachers == "auto":
@@ -1062,7 +1068,168 @@ if "kd7" in STAGES:
 display(pd.DataFrame(TIMES)) if "pd" in globals() else print(TIMES)
 json.dump(TIMES, open(f"{LOGS}/times_{time.strftime('%Y%m%d_%H%M%S')}.json", "w"), indent=1)
 print("FAILED:", FAILED or "none")
-print("Next: open kd_bench_t4 on a T4 runtime and re-time every student.")
+print("Next: re-time every student on a T4 with kd_bench_t4.")
+'''),
+]
+kd_all = kd_all_head + KD_ALL_BODY
+
+# ============================================================================ kd_all (own GPU server)
+kd_all_server = [
+    md("""
+# kd_all_server — the whole distillation pipeline on your own GPU server
+
+The same pipeline as `kd_all_colab`, for a Linux machine with an NVIDIA GPU: no Google Drive,
+everything stays on the server's disk. It runs kd0 → kd7 in order, each stage as a separate Python
+process.
+
+**Resuming.** If the kernel dies or the server restarts, run all cells again.
+* Finished stages, teacher folds and student variants are skipped.
+* Teacher and S3/S4 training resumes from `last.pt`.
+* S2 restarts the variant that was running.
+
+**Run it so it survives a closed SSH session.** Either keep Jupyter in `tmux`/`screen`, or run the
+notebook headless inside `tmux`:
+
+    jupyter nbconvert --to notebook --execute kd_all_server.ipynb --output kd_all_server.out.ipynb \\
+        --ExecutePreprocessor.timeout=-1
+
+Each stage's full output is also written to `RUNS_ROOT/_logs/<stage>.log` (`tail -f` it).
+
+**Requirements.** A Python environment with `torch` (for an RTX Pro 6000 / Blackwell GPU: a CUDA
+12.8+ build, torch ≥ 2.7), `transformers`, `tokenizers`, `datasets`, `huggingface_hub`,
+`scikit-learn`, `scipy` and `joblib`. The check cell below tells you what's missing. You also need
+internet access to Hugging Face, or a filled HF cache.
+
+**Resources (estimates).**
+* GPU memory: ~8–12 GB at peak (UniXcoder teacher training).
+* RAM: ~32 GB free with `PARALLEL_CPU = True`.
+* Disk: ~5 GB under `RUNS_ROOT`, plus ~2 GB of Hugging Face cache.
+* Time: roughly 3–4 h per seed on an RTX Pro 6000 / A100-class GPU. The first run gives the real
+  number.
+
+⚠ **Runtimes and scores printed here are provisional.** Re-time the students on a T4 with
+`kd_bench_t4`. The last cell zips everything that notebook needs (`students_for_bench.zip`, ~1–2 GB)
+for upload to Kaggle as a private dataset.
+
+**Before the first real run:** set `SMOKE = True` and run all cells (~10 min). Then set it back to
+`False`.
+"""),
+    md("## Settings"),
+    code("""
+# SETTINGS
+HF_TOKEN  = ""      # your Hugging Face read token (hf_...). "" = use $HF_TOKEN if set. Never commit or share it filled in.
+GPU       = "0"     # which GPU to use (CUDA_VISIBLE_DEVICES); pick a free one from nvidia-smi
+WORK_DIR  = "kd_work"        # the pipeline's code is written here (relative to where Jupyter was started)
+RUNS_ROOT = "kd_work/runs"   # all outputs: logits, soft targets, students, logs
+HF_HOME   = ""      # optional Hugging Face cache folder ("" = ~/.cache/huggingface)
+
+SMOKE     = False   # True: tiny end-to-end check into RUNS_ROOT + "_smoke"
+STAGES    = ["kd0", "kd1", "kd2", "kd3", "students", "kd7"]
+
+# kd0 needs the earlier full-data checkpoints; without them it is skipped and both teachers are trained
+# (kd3 then makes the same ensemble-vs-UniXcoder decision on the new teachers).
+UNIX_CKPT = ""      # path to unixcoder_base_len512/model.pt, if you have it
+T5S_CKPT  = ""      # path to codet5_small_len512/model.pt, if you have it
+TEACHER_SET = "auto"   # "auto" = follow kd0's gate | "all" = UniXcoder + CodeT5-small | "unixcoder"
+
+# (label, stage, settings): one entry per student configuration, run for every seed in SEEDS
+STUDENTS = [
+    ("S1_cwe",   "kd4", {"USE_CWE_FEATURES": True}),    # ⚠ CWE-style features need organiser approval
+    ("S1_nocwe", "kd4", {"USE_CWE_FEATURES": False}),
+    ("S2",       "kd5", {}),
+    ("S3",       "kd6", {"MAX_LEN": 512}),
+    ("S4",       "kd6", {"MAX_LEN": 256}),
+]
+SEEDS = [0]            # later, for the best two students: [0, 1, 2]
+
+PARALLEL_CPU  = True   # run kd2 and the S1 (kd4) jobs on the CPU while the GPU trains
+STOP_ON_ERROR = False  # students only: False = log the failure and carry on with the next student
+OVERRIDES = {}         # extra settings per stage, e.g. {"kd1": {"MICRO_BS": 16}}
+PACKAGE_FOR_BENCH = True   # last cell: zip the students for kd_bench_t4
+REQUIRE_GPU = True         # False only for a CPU-only smoke test
+"""),
+    md("## Environment"),
+    code('''
+import os, sys, subprocess
+START = globals().get("START") or os.getcwd()     # re-running this cell must not nest folders
+at = lambda p: p if os.path.isabs(p) else os.path.join(START, p)
+WORK_DIR, RUNS_ROOT = at(WORK_DIR), at(RUNS_ROOT)
+UNIX_CKPT, T5S_CKPT = (at(p) if p else "" for p in (UNIX_CKPT, T5S_CKPT))
+
+os.environ["CUDA_VISIBLE_DEVICES"] = str(GPU)    # every stage process inherits this
+token = HF_TOKEN or os.environ.get("HF_TOKEN", "")
+if token:
+    os.environ["HF_TOKEN"] = token               # read by datasets / transformers / huggingface_hub in every stage
+    print("HF token: set")
+else:
+    print("HF token: none (public downloads still work, with lower rate limits)")
+del token
+if HF_HOME:
+    os.environ["HF_HOME"] = at(HF_HOME)
+os.makedirs(WORK_DIR, exist_ok=True)
+os.chdir(WORK_DIR)
+print("python:", sys.executable)
+print("code   ->", WORK_DIR)
+print("outputs ->", RUNS_ROOT + ("_smoke" if SMOKE else ""))
+'''),
+    code('''
+# checks run in a separate process, so this kernel never initialises CUDA
+print(subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total", "--format=csv"],
+                     capture_output=True, text=True).stdout or "nvidia-smi not found")
+CHECK = """
+import importlib.util
+missing = [m for m in ["torch", "transformers", "tokenizers", "datasets", "huggingface_hub", "sklearn", "scipy",
+                       "joblib", "pandas"] if importlib.util.find_spec(m) is None]
+print("missing packages:", missing or "none")
+import torch
+print("torch", torch.__version__, "CUDA build", torch.version.cuda)
+if not torch.cuda.is_available():
+    assert not REQUIRE_GPU, "CUDA not available (check GPU / CUDA_VISIBLE_DEVICES / driver / torch build)"
+    print("!! no GPU: running on CPU (smoke test only)"); raise SystemExit(0)
+print("GPU:", torch.cuda.get_device_name(0), "capability", torch.cuda.get_device_capability(0),
+      f"{torch.cuda.get_device_properties(0).total_memory / 2**30:.0f} GiB")
+x = torch.randn(512, 512, device="cuda")
+with torch.autocast("cuda", dtype=torch.bfloat16):
+    y = (x @ x).float().sum().item()
+print("GPU matmul (bf16): ok")
+"""
+r = subprocess.run([sys.executable, "-c", f"REQUIRE_GPU = {REQUIRE_GPU}\\n" + CHECK], capture_output=True, text=True)
+print(r.stdout, r.stderr[-2000:])
+if r.returncode != 0:
+    print("!! environment check failed (see the error above).")
+    if "no kernel image" in r.stderr or "not compatible" in r.stderr:
+        print("This torch build doesn't support the GPU. Install a CUDA 12.8+ build, e.g.\\n"
+              "   pip install torch --index-url https://download.pytorch.org/whl/cu128")
+    if "missing packages: [" in r.stdout or "No module named" in r.stderr:
+        print("Install what's missing: pip install transformers tokenizers datasets huggingface_hub scikit-learn scipy joblib pandas")
+    raise SystemExit("fix the environment, then run all cells again")
+'''),
+    *KD_ALL_BODY,
+    md("""
+## Package the students for `kd_bench_t4`
+
+Zips every student folder: the weights, featurizers and tokenizers `kd_bench_t4` loads, plus dev
+predictions and results. Teacher folders and `last.pt` files are left out. Upload the zip to
+Kaggle (*Datasets → New dataset*, private), attach it to `kd_bench_t4` on a T4 and set
+`RUNS_ROOT = ""` there. Kaggle unpacks the zip and the notebook finds the students automatically.
+"""),
+    code('''
+import zipfile
+if PACKAGE_FOR_BENCH:
+    zp = f"{ROOT}/students_for_bench.zip"
+    runs = sorted(d for d in os.listdir(ROOT) if d.startswith("kd_student_")
+                  and os.path.exists(f"{ROOT}/{d}/student_result.json"))
+    n = 0
+    with zipfile.ZipFile(zp + ".tmp", "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        for d in runs:
+            has_encoder = os.path.isdir(f"{ROOT}/{d}/encoder")   # S3/S4: model.pt duplicates encoder/ + head.pt
+            for base, _, files in os.walk(f"{ROOT}/{d}"):
+                for f in files:
+                    if f.startswith("last.pt") or (has_encoder and f == "model.pt" and base == f"{ROOT}/{d}"):
+                        continue
+                    z.write(os.path.join(base, f), os.path.relpath(os.path.join(base, f), ROOT)); n += 1
+    os.replace(zp + ".tmp", zp)
+    print(f"{len(runs)} student runs, {n} files -> {zp} ({os.path.getsize(zp) / 2**30:.2f} GiB)")
 '''),
 ]
 
@@ -1087,8 +1254,10 @@ during training. Dev predictions are copied from training for kd7's bootstrap.
 Results go to `RUNS_ROOT/kd_bench_t4_<run>/student_result.json`. The comparison goes to
 `RUNS_ROOT/kd7_compare_t4/decision.json`. Training outputs are not changed.
 
-**Where to run:** a Colab **T4** runtime with the same Drive (simplest). On Kaggle (T4), attach the
-`RUNS_ROOT` folder as a dataset and set `RUNS_ROOT = ""`; outputs then go to `/kaggle/working/runs`.
+**Where to run:**
+* **Kaggle (T4):** upload `students_for_bench.zip` (last cell of `kd_all_server`) or the runs folder
+  as a private dataset, attach it, and set `RUNS_ROOT = ""`. Outputs go to `/kaggle/working/runs`.
+* **Colab T4 runtime:** keep `RUNS_ROOT` on the same Drive that `kd_all_colab` wrote to.
 
 **Runtime:** about 5–10 min per GPU student (2 paddings × 10 reps on 30,655 functions) and ~5 min
 per S1 variant. That's about 30–60 min for one seed of every student.
@@ -1111,14 +1280,14 @@ if RUNS_ROOT:
 """),
     md("## Code\nWritten from the repo by `python distill/make_notebooks.py`; edit it there, not here."),
     code("import os\n" + "\n".join(f"os.makedirs({d!r}, exist_ok=True)"
-                                   for d in ["distill", "distill/stages", "cheap", "hybrid"])),
+                                   for d in ["distill", "distill/stages", "hybrid"])),
     embed("distill/kdlib.py"), *[embed(p) for p in ALL_SRC], embed_text("distill/stages/kd7.py", to_script("kd7", kd7)),
     code('''
 import sys, json, time, gc, shutil, subprocess, importlib
-sys.path.insert(0, "distill"); sys.path.insert(0, "cheap")
+sys.path.insert(0, "distill")
 import numpy as np, pandas as pd, torch, joblib
 import kdlib as K
-import common as CH          # also needed to unpickle S1's featurizer
+import lexical as CH         # also needed to unpickle S1's featurizer
 importlib.reload(K)
 try:
     display
@@ -1265,4 +1434,5 @@ if __name__ == "__main__":
     save("kd7_compare_students.ipynb", kd7)
     write_stages()
     save("kd_all_colab.ipynb", kd_all)
+    save("kd_all_server.ipynb", kd_all_server)
     save("kd_bench_t4.ipynb", kd_bench_t4)

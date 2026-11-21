@@ -22,7 +22,6 @@ for _k, _v in _ast.literal_eval(os.environ.get("KD_SETTINGS") or "{}").items():
     print(f"setting {_k} = {_v!r}")
 
 import os
-os.makedirs('cheap', exist_ok=True)
 os.makedirs('distill', exist_ok=True)
 
 import sys, json, time, gc, importlib
@@ -34,8 +33,7 @@ try:
     display
 except NameError:
     display = print
-sys.path.insert(0, "cheap")
-import common as CH   # cheap/common.py: LexicalFeaturizer, CWE-style hand features
+import lexical as CH   # distill/lexical.py: LexicalFeaturizer, CWE-style hand features
 importlib.reload(CH)
 
 STUDENT = "S1_linear" + ("_cwe" if USE_CWE_FEATURES else "")

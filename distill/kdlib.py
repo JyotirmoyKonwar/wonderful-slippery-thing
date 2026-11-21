@@ -10,7 +10,7 @@ Contents
             make_folds(): 2-fold cross-fitting split of the train portion, stratified on the
             joint label, exact duplicates (after whitespace normalisation) kept in one fold.
   text      comments(), mat_tag(), normalize_ws(), mat_dense(): MAT-tag/comment features only
-            (no CWE features here; those live in cheap/common.py and are flagged in the plan).
+            (no CWE features here; those live in distill/lexical.py and are flagged in the plan).
   model     load_tok(), build_encoder() (with layer truncation), Classifier (mean pooling + MLP,
             state-dict compatible with the earlier CodeT5-small / UniXcoder notebooks),
             domain tokenizer + Fast Vocabulary Transfer for CodeT5.
