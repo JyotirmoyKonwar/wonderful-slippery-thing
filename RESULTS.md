@@ -188,6 +188,65 @@ The students were trained on an NVIDIA RTX PRO 6000 Blackwell, and their runtime
 
 The score on the T4 is the one recorded above, since the leaderboard runs on a T4.
 
+## Final sweep: smaller students with the padding-robust wrapper (`final/`)
+
+Seven new CodeT5-small students (domain tokenizer, labels-only unless noted), each trained once by an `f1_train_*` notebook on the RTX PRO 6000 Blackwell, 5 epochs (3 for the `_s3` runs), BS 32. Every run was scored through the `PaddingRobust` wrapper, which sorts rows by length, trims padding and bins inputs by 32 tokens, so its cost does not depend on how the caller pads. Its logits match the plain model to under 7e-6 (fp32) in all seven runs. Thresholds are tuned on dev (21,459 rows: 7,038 Vulnerability and 354 MAT positives); the public split (30,655 rows) was only scored. The decision uses dev only.
+
+Naming: `L2`/`L3`/`L4` = encoder blocks kept (CodeT5-small has 6). `pretrained` = first N pretrained blocks with FVT embeddings; `s3` = first N blocks of the fine-tuned S3 student, trained again for 3 epochs at half the learning rate; `kd` = distillation from the kd3 soft targets.
+
+| Run | Params | Dev Vuln | Dev MAT | **Dev F1** | Public Vuln | Public MAT | **Public F1** | Train (min) |
+|---|---|---|---|---|---|---|---|---|
+| L4 pretrained, seed 1 | 29.2M | 0.9458 | 0.9231 | **0.9345** | 0.9417 | 0.9310 | 0.9363 | 37 |
+| L4 pretrained, seed 2 | 29.2M | 0.9444 | 0.9196 | 0.9320 | 0.9420 | 0.9307 | 0.9363 | 38 |
+| L3 pretrained | 26.1M | 0.9357 | 0.9228 | 0.9293 | 0.9330 | 0.9279 | 0.9304 | 32 |
+| L3 from S3 | 26.1M | 0.9365 | 0.9173 | 0.9269 | 0.9349 | 0.9300 | 0.9325 | 20 |
+| L2 pretrained | 22.9M | 0.9167 | 0.9259 | 0.9213 | 0.9174 | 0.9213 | 0.9194 | 26 |
+| L2 from S3 | 22.9M | 0.9225 | 0.9203 | 0.9214 | 0.9205 | 0.9325 | 0.9265 | 16 |
+| L2 pretrained + KD | 22.9M | 0.9262 | 0.9198 | 0.9230 | 0.9242 | 0.9257 | 0.9249 | 34 |
+
+The incumbent (S3 labels-only, L4, seed 0) is scored by `f9_bench_compare`, not listed here. Its two seed replicates have a dev mean F1 of 0.9332 (std 0.0017 over the two). The earlier KD seed-0 student scored dev 0.9325 / public 0.9381 through the wrapper.
+
+### Paired bootstrap on dev (500 resamples, thresholds fixed)
+
+| Comparison (a − b) | Δ dev F1 | 95% CI | P(a not better) |
+|---|---|---|---|
+| L3 pretrained − L4 seed 1 | −0.0052 | [−0.0078, −0.0025] | 1.00 |
+| L3 pretrained − L4 seed 2 | −0.0027 | [−0.0062, +0.0008] | 0.94 |
+| L2 pretrained − L4 seed 1 | −0.0132 | [−0.0165, −0.0097] | 1.00 |
+| L2 pretrained − L4 seed 2 | −0.0107 | [−0.0141, −0.0067] | 1.00 |
+| L3 from S3 − L3 pretrained | −0.0024 | [−0.0056, +0.0005] | 0.93 |
+| L2 from S3 − L2 pretrained | +0.0002 | [−0.0041, +0.0043] | 0.47 |
+| L2 KD − L2 pretrained | +0.0018 | [−0.0024, +0.0048] | 0.16 |
+| L4 seed 1 − L4 seed 2 | +0.0025 | [−0.0005, +0.0060] | 0.07 |
+
+### What the F1 results say
+
+1. **Each block removed costs F1, and the cost grows.** Going from 4 to 3 blocks loses about 0.003–0.005 dev F1; going to 2 blocks loses about 0.011–0.013. The L2 loss is significant against both L4 seeds. The L3 loss is significant against seed 1 and not against seed 2, because the two L4 seeds themselves differ by 0.0025 (seed 1 − seed 2, p = 0.07). With two seeds, that is the size of noise to compare against.
+2. **The loss is in Vulnerability, not MAT.** Dev Vulnerability F1 falls from about 0.945 (L4) to 0.936 (L3) and 0.917–0.926 (L2). Dev MAT F1 stays at 0.917–0.926 for every depth. MAT recall is 0.856–0.864 in all seven runs and precision is 0.98–1.00, the same ceiling noted in Observations. Only 354 dev MAT positives, so a single row moves MAT F1 by about 0.001.
+3. **Starting from S3 does not help at 2 layers and may hurt at 3.** L2 from S3 equals L2 pretrained on dev (+0.0002, p = 0.47), and L3 from S3 is 0.0024 lower (p = 0.93). It trains in 16–20 minutes rather than 26–32. On the public split the `_s3` runs score higher than their pretrained twins (L3 +0.002, L2 +0.007), but that split was not used for the choice, and the gap there is mostly MAT, which has few positives.
+4. **KD on the 2-layer student gives +0.0018 dev F1, not significant** (p = 0.16, CI includes 0). This matches the earlier S1–S4 result that KD is worth at most +0.002. It costs the 5-hour teacher pipeline, so it is not worth it.
+5. **No small student matches L4 on dev.** The best 2- or 3-block run on dev is L3 pretrained (0.9293), 0.003–0.005 below L4.
+
+### Expected score trade-off (estimate, pending `f9`)
+
+GFLOPs and runtime for the seven runs had not been measured when this was written (`f9_bench_compare` was still running). Taking each removed block as about 25% of S3's compute (115,929 GFLOPs, 25.8 s on a T4), the efficiency terms move by about +0.0032 per block removed at the public size and about twice that at the hidden 2× size, while 0.01 of mean F1 costs 0.006. Using the dev F1 above:
+
+| Run | Δ dev F1 vs L4 mean (0.9332) | Δ score, public size | Δ score, hidden 2× |
+|---|---|---|---|
+| L3 pretrained | −0.0039 | ≈ +0.001 | ≈ +0.004 |
+| L3 from S3 | −0.0063 | ≈ −0.001 | ≈ +0.003 |
+| L2 pretrained | −0.0119 | ≈ −0.001 | ≈ +0.006 |
+| L2 from S3 | −0.0118 | ≈ −0.001 | ≈ +0.006 |
+| L2 pretrained + KD | −0.0102 | ≈ 0.000 | ≈ +0.007 |
+
+These are rough: they assume exactly 25% per block and a runtime proportional to GFLOPs. All differences are below 0.01 and inside the seed-to-seed spread, so the public-size gain from shrinking is about zero. Shrinking pays only if the hidden test is about 2× the public one, and then only by about 0.003–0.007. Replace this table with the measured values from `final/final_runs/f9_runs.csv` and `f9_decision.json` once f9 finishes, and re-time on a T4 (`t4_bundle.zip`) for the final numbers.
+
+### Caveats for this sweep
+
+- One seed for every run except L4 (seeds 1 and 2; the incumbent seed 0 comes from f9). A choice among the smaller configurations is therefore not supported by seed variance yet. The f9 notebook warns about this when the chosen configuration has fewer than 3 seeds.
+- Dev is used both to tune thresholds and to select the configuration, so differences of a few thousandths on dev are optimistic.
+- Public F1 for the two L4 seeds (0.9363) is slightly below the 0.937–0.939 recorded for S3 above. That is within seed spread, but the cause was not checked.
+
 ## Observations
 
 1. **The score depends mostly on efficiency.** CodeT5-small beats the baseline by +0.195. Only about 0.012 of that comes from F1; most comes from the FLOPs term (+0.16).
