@@ -1,0 +1,478 @@
+"""Writes the final-sweep notebooks into final/notebooks/ (run: python final/make_notebooks.py).
+
+  f1_train_<run>.ipynb   one training run each; all of them can run at the same time
+  f9_bench_compare.ipynb run after the f1 notebooks finish: re-scores every run, times it,
+                         compares against the incumbent and picks the configuration
+
+Every notebook embeds final/flib.py as a code cell, so a notebook is self-contained: copy it
+anywhere on the server and run it. Edit flib.py / this file, then regenerate.
+"""
+
+import json
+import os
+import textwrap
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "notebooks")
+LIB = open(os.path.join(HERE, "flib.py")).read()
+
+# (run name, settings overrides). The run name is also derived inside the notebook from the
+# settings, so changing SEED in a copy gives a new run folder automatically.
+FT = dict(INIT="s3", EPOCHS=3, LR=5e-5, HEAD_LR=5e-4, EMB_LR=2.5e-4)
+RUNS = [
+    ("L4_pretrained_s1", dict(LAYERS=4, SEED=1), "Seed replicate of the incumbent S3 labels-only (seed 0 already exists)."),
+    ("L4_pretrained_s2", dict(LAYERS=4, SEED=2), "Seed replicate of the incumbent S3 labels-only."),
+    ("L3_pretrained_s0", dict(LAYERS=3), "3 of 6 pretrained CodeT5-small blocks: ~25% less compute than S3."),
+    ("L2_pretrained_s0", dict(LAYERS=2), "2 of 6 pretrained CodeT5-small blocks: ~50% less compute than S3."),
+    ("L3_s3_s0", dict(LAYERS=3, **FT), "First 3 blocks of the fine-tuned S3 student, fine-tuned again (3 epochs, half LR)."),
+    ("L2_s3_s0", dict(LAYERS=2, **FT), "First 2 blocks of the fine-tuned S3 student, fine-tuned again (3 epochs, half LR)."),
+    ("L2_pretrained_kd_s0", dict(LAYERS=2, KD=True),
+     "L2 with distillation from the existing kd3 teacher-ensemble soft targets: does KD rescue the smallest student?"),
+]
+
+KERNEL = {"display_name": "Python 3", "language": "python", "name": "python3"}
+
+
+def md(s):
+    return {"cell_type": "markdown", "metadata": {}, "source": textwrap.dedent(s).strip("\n")}
+
+
+def code(s):
+    return {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
+            "source": textwrap.dedent(s).strip("\n")}
+
+
+def write(name, cells):
+    for i, c in enumerate(cells):
+        c["id"] = f"c{i:02d}"
+        c["source"] = c["source"].splitlines(keepends=True)
+    nb = {"cells": cells, "metadata": {"kernelspec": KERNEL, "language_info": {"name": "python"}},
+          "nbformat": 4, "nbformat_minor": 5}
+    path = os.path.join(OUT, name)
+    with open(path, "w") as f:
+        json.dump(nb, f, indent=1)
+    print("wrote", os.path.relpath(path, os.path.dirname(HERE)))
+
+
+ENV_CELL = '''
+import os, sys, time, json, gc, shutil
+START = globals().get("START") or os.getcwd()      # re-running this cell must not nest folders
+at = lambda p: p if (not p or os.path.isabs(p)) else os.path.join(START, p)
+RUNS_ROOT = at(RUNS_ROOT) + ("_smoke" if SMOKE else "")
+os.environ["CUDA_VISIBLE_DEVICES"] = str(GPU)      # before torch touches CUDA
+token = HF_TOKEN or os.environ.get("HF_TOKEN", "")
+if token:
+    os.environ["HF_TOKEN"] = token
+del token
+if HF_HOME:
+    os.environ["HF_HOME"] = at(HF_HOME)
+os.makedirs(RUNS_ROOT, exist_ok=True)
+print("python :", sys.executable)
+print("outputs:", RUNS_ROOT)
+print("reads  :", OLD_RUNS or "-", "(read only)")
+'''
+
+
+def train_notebook(run, over, why):
+    s = dict(LAYERS=4, INIT="pretrained", KD=False, SEED=0, EPOCHS=5, LR=1e-4, HEAD_LR=1e-3, EMB_LR=5e-4,
+             GPU="0")
+    s.update(over)
+    settings = f'''
+    # SETTINGS ({run})
+    LAYERS     = {s["LAYERS"]}           # encoder blocks kept (CodeT5-small has 6; the incumbent S3 has 4)
+    # INIT: "pretrained" = first LAYERS blocks of Salesforce/codet5-small + FVT embeddings
+    #       "s3"         = first LAYERS blocks (+ embeddings, head) of the fine-tuned S3 labels-only student
+    INIT       = "{s["INIT"]}"
+    KD         = {s["KD"]}          # True: distil from the kd3 teacher-ensemble soft targets (as in kd6)
+    SEED       = {s["SEED"]}
+    EPOCHS, BS = {s["EPOCHS"]}, 32
+    LR, HEAD_LR, EMB_LR = {s["LR"]}, {s["HEAD_LR"]}, {s["EMB_LR"]}   # encoder / head / embedding table
+    MAX_LEN    = 512
+    ALPHA, KD_T = (0.3, 0.1), 2.0   # KD only: weight of the hard loss per task, temperature
+
+    GPU        = "{s["GPU"]}"          # CUDA_VISIBLE_DEVICES; pick the less busy GPU from nvidia-smi
+    RUNS_ROOT  = "final_runs"   # outputs go to RUNS_ROOT/<run name>/ (relative to where Jupyter started)
+    OLD_RUNS   = "/scratch/user4/code_classification/kd_work/runs"   # earlier runs: READ ONLY
+    S3_RUN     = "kd_student_S3_codet5s_L4_len512_domtok_labels_seed0"   # domain tokenizer (+ weights if INIT="s3")
+    SOFT_TARGETS = "kd3_soft_targets/soft_targets.npz"                  # under OLD_RUNS; KD only
+    HF_TOKEN   = ""   # "" = use $HF_TOKEN if set. Never commit it filled in.
+    HF_HOME    = ""   # optional Hugging Face cache folder
+    DATA_DIR   = ""   # optional load_from_disk() folder from preprocessing/preprocess.py ("" = download)
+    SMOKE      = False   # True: a few-minute end-to-end check on 3,000 rows into RUNS_ROOT + "_smoke"
+    '''
+    cells = [
+        md(f'''
+        # f1 · {run}
+
+        {why}
+
+        One training run of the final sweep. Every `f1_train_*` notebook is independent, so run them
+        all at the same time (spread them over both GPUs with the `GPU` setting). When they have all
+        finished, run `f9_bench_compare` to time them and pick the configuration.
+
+        * **Reads** (never writes) the earlier runs in `OLD_RUNS`: the domain tokenizer of the S3
+          student, its weights when `INIT = "s3"`, and the kd3 soft targets when `KD = True`.
+        * **Writes** only to `RUNS_ROOT/<run name>/`: `model.pt`, `best.json`, `result.json`,
+          dev/validation probabilities, `train.log` (`tail -f` it) and `export/` (encoder,
+          head, tokenizer, `model_config.json`).
+        * **Resumes** from `last.pt` if the kernel dies: run all cells again. A finished run
+          (`result.json` present) is not retrained.
+        * No regex post-processing: the one model predicts both labels (on dev the regex OR added
+          0.0000 MAT F1 to S3).
+
+        Headless, so a closed SSH session doesn't kill it (inside `tmux`):
+
+            jupyter nbconvert --to notebook --execute {"f1_train_" + run}.ipynb \\
+                --output {"f1_train_" + run}.out.ipynb --ExecutePreprocessor.timeout=-1
+        '''),
+        md("## Settings"),
+        code(settings),
+        md("## Environment"),
+        code(ENV_CELL),
+        md("## Library\nGenerated from `final/flib.py` by `final/make_notebooks.py`; edit it there."),
+        code(LIB),
+        md("## Data and tokenizer"),
+        code('''
+        CONFIG = f"L{LAYERS}_{INIT}" + ("_kd" if KD else "")
+        RUN = f"{CONFIG}_s{SEED}"
+        OUT = os.path.join(RUNS_ROOT, RUN)
+        guard_path(OUT, OLD_RUNS)
+        os.makedirs(OUT, exist_ok=True)
+        sys.stdout = Tee(os.path.join(OUT, "train.log"))
+        print(f"== {RUN} ==  ({time.strftime('%Y-%m-%d %H:%M')})")
+        device, amp = setup(SEED)
+
+        S3_DIR = os.path.join(OLD_RUNS, S3_RUN)
+        tok_src = os.path.join(S3_DIR, "tokenizer")
+        assert os.path.exists(os.path.join(tok_src, "tokenizer.json")), f"domain tokenizer not found in {tok_src}"
+        tok = load_tok(tok_src)
+        PAD = tok.pad_token_id
+
+        MAXLEN = 128 if SMOKE else MAX_LEN
+        d = load_data(DATA_DIR, sample=3000 if SMOKE else 0, test_sample=1000 if SMOKE else 0)
+        Xtr, Xdev = rows(d, d["idx_tr"]), rows(d, d["idx_dev"])
+        Ytr, Ydev = d["Y"][d["idx_tr"]], d["Y"][d["idx_dev"]]
+        t = time.time()
+        S_tr, S_dev = pretokenize(tok, Xtr, MAXLEN), pretokenize(tok, Xdev, MAXLEN)
+        L = np.array([len(x) for x in S_dev])
+        print(f"tokenised in {time.time() - t:.0f}s | dev mean {L.mean():.1f} tokens, {100 * (L >= MAXLEN).mean():.2f}% truncated")
+        DONE = os.path.exists(os.path.join(OUT, "result.json"))
+        if DONE:
+            print("result.json exists: this run is finished; the cells below only reload and re-export it.")
+        '''),
+        md("## Model"),
+        code('''
+        import torch, torch.nn as nn
+        set_seed(SEED)
+        if INIT == "pretrained":
+            model = make_classifier(build_encoder(BASE_ID))
+            truncate_layers(model.encoder, LAYERS)
+            old = model.encoder.get_input_embeddings().weight.data.clone()
+            W = fvt_embeddings(old, codet5_bpe(BASE_ID), tok)
+            emb = nn.Embedding(W.shape[0], W.shape[1]); emb.weight.data.copy_(W)
+            model.encoder.set_input_embeddings(emb); model.encoder.config.vocab_size = W.shape[0]
+        elif INIT == "s3":
+            model = make_classifier(build_encoder(os.path.join(S3_DIR, "encoder")))
+            model.head.load_state_dict(torch.load(os.path.join(S3_DIR, "head.pt"), map_location="cpu"))
+            truncate_layers(model.encoder, LAYERS)
+            print("init from", S3_DIR)
+        else:
+            raise ValueError(INIT)
+        model = model.to(device)
+        print(f"model: {n_layers(model.encoder)} blocks, {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params "
+              f"(embedding {model.encoder.get_input_embeddings().weight.numel() / 1e6:.1f}M)")
+        '''),
+        md("## Soft targets (KD only)"),
+        code('''
+        Ztr = None
+        if KD:
+            st_path = os.path.join(OLD_RUNS, SOFT_TARGETS)
+            st = np.load(st_path)
+            full = dict(zip(st["idx"].tolist(), st["z"]))
+            Ztr = np.array([full.get(i, (np.nan, np.nan)) for i in d["idx_tr"]], np.float32)
+            print(f"soft targets {st_path}: cover {100 * (~np.isnan(Ztr[:, 0])).mean():.1f}% of train rows")
+        '''),
+        md("## Train"),
+        code('''
+        t_train = time.time()
+        if DONE:
+            model.load_state_dict(torch.load(os.path.join(OUT, "model.pt"), map_location=device))
+        else:
+            train_classifier(model, S_tr, Ytr, S_dev, Ydev, PAD, device, amp, OUT, epochs=EPOCHS, bs=BS, lr=LR,
+                             head_lr=HEAD_LR, emb_lr=EMB_LR, seed=SEED, Ztr=Ztr, alpha=ALPHA, T=KD_T,
+                             max_steps=40 if SMOKE else 0, log_every=10 if SMOKE else 200)
+        train_min = (time.time() - t_train) / 60
+        '''),
+        md("## Evaluate, check the padding-robust wrapper, export\n"
+           "Thresholds are chosen on dev; the public validation split is only scored. Timing is done "
+           "later by `f9` (runs sharing a GPU can't be timed fairly)."),
+        code('''
+        model.eval()
+        robust = PaddingRobust(model, MAXLEN).eval()
+        Pdev = sigmoid(predict_logits(robust, S_dev, PAD, device, amp, bs=600))
+        thr = best_thresholds(Ydev, Pdev)
+        S_te = pretokenize(tok, d["Xte"], MAXLEN)
+        Pte = sigmoid(predict_logits(robust, S_te, PAD, device, amp, bs=600))
+        res_dev, res_te = scores(Ydev, Pdev, thr), scores(d["Yte"], Pte, thr)
+        eq = check_equivalence(model, robust, S_te, PAD, device, max_len=MAXLEN)
+        print(f"thresholds {thr} | PaddingRobust vs plain (fp32, padded to {MAXLEN}): max |dlogit| = {eq:.2e}")
+        assert eq < 1e-3, "PaddingRobust changed the predictions"
+        print("dev:"); print(score_table(res_dev))
+        print("validation (public test split):"); print(score_table(res_te))
+
+        best = json.load(open(os.path.join(OUT, "best.json")))
+        cfg = dict(name=RUN, config=CONFIG, layers=LAYERS, init=INIT, kd=KD, seed=SEED, max_len=MAXLEN,
+                   thresholds=thr, normalize_whitespace=True, chunk_tokens=robust.chunk_tokens,
+                   max_rows=robust.max_rows, bin_width=robust.bin_width)
+        np.save(os.path.join(OUT, "dev_probs.npy"), Pdev.astype(np.float32))
+        np.save(os.path.join(OUT, "dev_labels.npy"), Ydev)
+        np.save(os.path.join(OUT, "val_probs.npy"), Pte.astype(np.float32))
+        export_run(OUT, model, tok, cfg)
+        if not DONE:
+            save_json(dict(cfg, best_step=best["step"], epochs=EPOCHS, lr=[LR, HEAD_LR, EMB_LR], dev=res_dev,
+                           validation=res_te, equivalence_max_abs_diff=eq, train_minutes=train_min,
+                           params_m=sum(p.numel() for p in model.parameters()) / 1e6, hardware=hardware(),
+                           smoke=SMOKE), os.path.join(OUT, "result.json"))
+            if os.path.exists(os.path.join(OUT, "last.pt")):
+                os.remove(os.path.join(OUT, "last.pt"))   # optimizer state, only needed for resuming
+        print(f"== {RUN} done: dev mean F1 {res_dev['Average']['f1']:.4f} | validation mean F1 {res_te['Average']['f1']:.4f}")
+        '''),
+    ]
+    write(f"f1_train_{run}.ipynb", cells)
+
+
+def bench_notebook():
+    cells = [
+        md('''
+        # f9 · bench and compare the final sweep
+
+        Run this **after every `f1_train_*` notebook has finished**, with the GPU to itself.
+
+        1. Finds every exported run under `RUNS_ROOT` and the earlier S3 students in `OLD_RUNS`
+           (copied into `RUNS_ROOT/_legacy/` as exports; the originals are only read).
+        2. Re-scores each one through the `PaddingRobust` wrapper: dev (thresholds chosen there) and
+           the public validation split (scored only).
+        3. Times each one the official way (profiler + 10 repetitions inside the timed region) in
+           `MODES`:
+           * `sorted600`: our own inference (length-sorted batches of 600).
+           * `max600`: inputs padded to 512 in their original order, batches of 600, i.e. if the
+             organisers batch and pad it themselves. The wrapper keeps this close to `sorted600`
+             (≈1.10× its FLOPs, against 3.4× for an unwrapped model).
+           * The incumbent is also timed **without** the wrapper, every input padded to 512 (in
+             batches of 64 so its attention fits in memory): the old 0.950 → 0.917 drop.
+        4. Compares configurations: mean ± std over seeds, a paired bootstrap on dev against the
+           incumbent, and the composite score. **The choice uses dev F1 only**; the validation
+           numbers are for the paper.
+        5. Zips the chosen configuration and the incumbent (`t4_bundle.zip`) for timing on a T4.
+
+        **Where to run it.** GFLOPs are exact anywhere. Runtime only counts on a T4: on the shared
+        server it is a rough number, so off a T4 the score uses a runtime *estimated* from GFLOPs
+        (scaled from S3's measured T4 numbers). For final numbers, upload `t4_bundle.zip` to
+        Colab/Kaggle (T4), unzip it to `RUNS_ROOT`, set `OLD_RUNS = ""`, and run this notebook again.
+        '''),
+        md("## Settings"),
+        code('''
+        RUNS_ROOT = "final_runs"   # where the f1 notebooks wrote (relative to where Jupyter started)
+        OLD_RUNS  = "/scratch/user4/code_classification/kd_work/runs"   # READ ONLY; "" on Colab/Kaggle
+        LEGACY    = {               # earlier students to include: run folder under OLD_RUNS -> (config, seed)
+            "kd_student_S3_codet5s_L4_len512_domtok_labels_seed0": ("L4_pretrained", 0),
+            "kd_student_S3_codet5s_L4_len512_domtok_kd_seed0": ("L4_pretrained_kd", 0),
+        }
+        INCUMBENT = "L4_pretrained_s0"   # current best: S3 labels-only, seed 0
+        MODES     = ["sorted600", "max600"]   # add "dynamic64" to reproduce the RESULTS.md timing
+        SELECT_MODE = "sorted600"        # inference mode used for the decision
+        REPS      = 10
+        BENCH     = True     # False: F1 only (no timing)
+        TIME_PLAIN = True    # also time the incumbent WITHOUT the wrapper, every input padded to 512 (batches of 64)
+        T4_REF    = {"runtime_s": 25.8, "gflops": 115929.1}   # S3 KD on a Colab T4, dynamic64 (RESULTS.md)
+        N_BOOT    = 1000
+        MAKE_BUNDLE = True
+        INCLUDE_SMOKE = False    # True: also pick up runs in RUNS_ROOT + "_smoke"
+
+        GPU       = "0"
+        HF_TOKEN  = ""
+        HF_HOME   = ""
+        DATA_DIR  = ""
+        SMOKE     = False   # True: 1,000 validation rows, 2 reps (quick check of this notebook)
+        '''),
+        md("## Environment"),
+        code(ENV_CELL),
+        md("## Library\nGenerated from `final/flib.py` by `final/make_notebooks.py`; edit it there."),
+        code(LIB),
+        md("## Collect runs"),
+        code('''
+        import glob, hashlib
+        import pandas as pd
+        sys.stdout = Tee(os.path.join(RUNS_ROOT, "f9.log"))
+        print(f"== f9 ({time.strftime('%Y-%m-%d %H:%M')}) ==")
+        device, amp = setup(0)
+        ON_T4 = device.type == "cuda" and "T4" in torch.cuda.get_device_name(0)
+        print("on a T4:", ON_T4, "| runtime used for the score:", "measured" if ON_T4 else "estimated from GFLOPs")
+
+        # legacy students -> RUNS_ROOT/_legacy/<config>_s<seed>/export (copies; originals are only read)
+        if OLD_RUNS:
+            for folder, (config, seed) in LEGACY.items():
+                src = os.path.join(OLD_RUNS, folder)
+                dst = os.path.join(RUNS_ROOT, "_legacy", f"{config}_s{seed}", "export")
+                guard_path(dst, OLD_RUNS)
+                if os.path.exists(os.path.join(dst, "model_config.json")) or not os.path.isdir(src):
+                    continue
+                os.makedirs(dst, exist_ok=True)
+                for f in ["encoder", "tokenizer"]:
+                    shutil.copytree(os.path.join(src, f), os.path.join(dst, f), dirs_exist_ok=True)
+                shutil.copy(os.path.join(src, "head.pt"), dst)
+                r = json.load(open(os.path.join(src, "student_result.json")))
+                save_json(dict(name=f"{config}_s{seed}", config=config, layers=r["config"]["layers"], init="pretrained",
+                               kd=r["variant"] == "kd", seed=seed, max_len=r["config"]["max_len"],
+                               thresholds=r["thresholds"], normalize_whitespace=True, legacy_source=src),
+                          os.path.join(dst, "model_config.json"))
+                print("copied legacy", folder, "->", dst)
+
+        roots = [RUNS_ROOT] + ([RUNS_ROOT + "_smoke"] if INCLUDE_SMOKE else [])
+        RUNS = sorted({os.path.dirname(os.path.dirname(p)) for r in roots
+                       for p in glob.glob(os.path.join(r, "**", "export", "model_config.json"), recursive=True)})
+        print(f"{len(RUNS)} runs:", [os.path.relpath(r, RUNS_ROOT) for r in RUNS])
+        assert RUNS, "no exported runs found"
+
+        d = load_data(DATA_DIR, sample=3000 if SMOKE else 0, test_sample=1000 if SMOKE else 0)
+        Xdev, Ydev = rows(d, d["idx_dev"]), d["Y"][d["idx_dev"]]
+        '''),
+        md("## Score and time every run"),
+        code('''
+        _tok_cache = {}
+        def tokenised(tok, path, max_len):
+            key = (hashlib.md5(open(os.path.join(path, "export", "tokenizer", "tokenizer.json"), "rb").read()).hexdigest(), max_len)
+            if key not in _tok_cache:
+                _tok_cache[key] = (pretokenize(tok, Xdev, max_len), pretokenize(tok, d["Xte"], max_len))
+            return _tok_cache[key]
+
+        reps = 2 if SMOKE else REPS
+        rows_out, probs = [], {}
+        for path in RUNS:
+            clf, tok, cfg = load_run(path, device)
+            name, ml = cfg["name"], cfg["max_len"]
+            S_dev, S_te = tokenised(tok, path, ml)
+            robust = PaddingRobust(clf, ml).eval()
+            Pdev = sigmoid(predict_logits(robust, S_dev, tok.pad_token_id, device, amp, bs=600))
+            thr = best_thresholds(Ydev, Pdev)
+            r_dev = scores(Ydev, Pdev, thr)
+            eq = check_equivalence(clf, robust, S_te, tok.pad_token_id, device, max_len=ml)
+            row = dict(run=name, config=cfg["config"], seed=cfg["seed"], layers=cfg["layers"],
+                       params_m=sum(p.numel() for p in clf.parameters()) / 1e6, thr=thr, eq_max_diff=eq,
+                       dev_vuln=r_dev["Vulnerability"]["f1"], dev_mat=r_dev["MAT"]["f1"], dev_f1=r_dev["Average"]["f1"])
+            Pte = None
+            if BENCH:
+                for mode in MODES:
+                    P, rt, gf = benchmark(robust, S_te, tok.pad_token_id, device, amp, mode, reps, ml)
+                    Pte = P if Pte is None else Pte
+                    row[f"{mode}_runtime"], row[f"{mode}_gflops"] = rt, gf
+                if name == INCUMBENT and TIME_PLAIN:
+                    _, rt, gf = benchmark(clf, S_te, tok.pad_token_id, device, amp, "max64", reps, ml)
+                    row["max_plain_runtime"], row["max_plain_gflops"] = rt, gf
+            if Pte is None:
+                Pte = sigmoid(predict_logits(robust, S_te, tok.pad_token_id, device, amp, bs=600))
+            r_te = scores(d["Yte"], Pte, thr)
+            row.update(val_vuln=r_te["Vulnerability"]["f1"], val_mat=r_te["MAT"]["f1"], val_f1=r_te["Average"]["f1"])
+            probs[name] = (Pdev, thr)
+            rows_out.append(row)
+            print(f"{name:24s} dev {row['dev_f1']:.4f} val {row['val_f1']:.4f} eq {eq:.1e} " + " ".join(
+                f"| {m} {row.get(m + '_runtime', float('nan')):.1f}s {row.get(m + '_gflops', float('nan')):,.0f} GF"
+                for m in (MODES if BENCH else [])), flush=True)
+            del clf, robust; gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        R = pd.DataFrame(rows_out).set_index("run")
+        R.to_csv(os.path.join(RUNS_ROOT, "f9_runs.csv"))
+        '''),
+        md("## Composite scores\n"
+           "`rt_used` is the measured runtime on a T4, otherwise an estimate: "
+           "`T4_REF runtime × GFLOPs / T4_REF GFLOPs`. `score_val` uses the validation F1 (public "
+           "split), `score_dev` the dev F1. `x2` = the same with runtime and GFLOPs doubled (hidden set "
+           "is 2× the public one, if the totals scale with it)."),
+        code('''
+        def add_scores(R, mode):
+            g = R[f"{mode}_gflops"]
+            rt = R[f"{mode}_runtime"] if ON_T4 else T4_REF["runtime_s"] * g / T4_REF["gflops"]
+            R[f"{mode}_rt_used"] = rt
+            for split in ["dev", "val"]:
+                R[f"{mode}_score_{split}"] = [composite(f, r, x) for f, r, x in zip(R[f"{split}_f1"], rt, g)]
+                R[f"{mode}_score_{split}_x2"] = [composite(f, 2 * r, 2 * x) for f, r, x in zip(R[f"{split}_f1"], rt, g)]
+        if BENCH:
+            for m in MODES:
+                add_scores(R, m)
+        if BENCH and INCUMBENT in R.index and "max_plain_gflops" in R:
+            g = R.loc[INCUMBENT, "max_plain_gflops"]
+            rt = R.loc[INCUMBENT, "max_plain_runtime"] if ON_T4 else T4_REF["runtime_s"] * g / T4_REF["gflops"]
+            print(f"incumbent WITHOUT the wrapper, every input padded to 512: {g:,.0f} GFLOPs, runtime {rt:.1f}s -> "
+                  f"score_val {composite(R.loc[INCUMBENT, 'val_f1'], rt, g):.4f}")
+        cols = ["config", "seed", "layers", "dev_f1", "val_f1"] + ([c for m in MODES for c in
+                (f"{m}_gflops", f"{m}_rt_used", f"{m}_score_val", f"{m}_score_val_x2")] if BENCH else [])
+        pd.set_option("display.width", 250)
+        print(R[cols].round(4).sort_values("dev_f1", ascending=False).to_string())
+        '''),
+        md("## Configurations: seeds, paired bootstrap on dev, decision"),
+        code('''
+        agg = {"dev_f1": ["mean", "std", "count"], "val_f1": ["mean", "std"]}
+        if BENCH:
+            agg.update({f"{SELECT_MODE}_gflops": "mean", f"{SELECT_MODE}_rt_used": "mean"})
+        C = R.groupby("config").agg(agg)
+        C.columns = ["_".join(c) for c in C.columns]
+        if BENCH:
+            C["score_dev"] = [composite(f, r, g) for f, r, g in zip(C["dev_f1_mean"], C[f"{SELECT_MODE}_rt_used_mean"],
+                                                                     C[f"{SELECT_MODE}_gflops_mean"])]
+            C["score_dev_x2"] = [composite(f, 2 * r, 2 * g) for f, r, g in zip(C["dev_f1_mean"], C[f"{SELECT_MODE}_rt_used_mean"],
+                                                                               C[f"{SELECT_MODE}_gflops_mean"])]
+            C["score_val"] = [composite(f, r, g) for f, r, g in zip(C["val_f1_mean"], C[f"{SELECT_MODE}_rt_used_mean"],
+                                                                    C[f"{SELECT_MODE}_gflops_mean"])]
+
+        # paired bootstrap on dev: every run vs the incumbent (same dev rows, each with its own dev thresholds)
+        boot = {}
+        if INCUMBENT in probs:
+            Pi, ti = probs[INCUMBENT]
+            for name, (P, t) in probs.items():
+                if name != INCUMBENT:
+                    boot[name] = paired_bootstrap(Ydev, P, t, Pi, ti, n=2 if SMOKE else N_BOOT)
+            R["dev_diff_vs_incumbent"] = [boot.get(n, {}).get("diff", 0.0) for n in R.index]
+            R["p_not_better"] = [boot.get(n, {}).get("p_not_better", float("nan")) for n in R.index]
+            print(R[["config", "dev_f1", "dev_diff_vs_incumbent", "p_not_better"]].round(4).to_string())
+
+        key = "score_dev" if BENCH else "dev_f1_mean"
+        C = C.sort_values(key, ascending=False)
+        print(); print(C.round(4).to_string())
+        CHOSEN = C.index[0]
+        n_seeds = int(C.loc[CHOSEN, "dev_f1_count"])
+        print(f"\\nchosen configuration (by {key}): {CHOSEN}  ({n_seeds} seed(s))")
+        if n_seeds < 3:
+            print(f"!! only {n_seeds} seed(s) for {CHOSEN}: open its f1 notebook, set SEED = 1 (then 2), run it, "
+                  "then re-run this notebook before trusting the choice.")
+        decision = dict(chosen=CHOSEN, key=key, on_t4=ON_T4, select_mode=SELECT_MODE, configs=C.reset_index().to_dict("records"),
+                        runs=R.reset_index().to_dict("records"), bootstrap_vs_incumbent=boot)
+        save_json(decision, os.path.join(RUNS_ROOT, "f9_decision.json"))
+        print("saved", os.path.join(RUNS_ROOT, "f9_decision.json"))
+        '''),
+        md("## Bundle for the T4\n"
+           "Exports of the chosen configuration (all seeds) and the incumbent, for timing on a "
+           "Colab/Kaggle T4 with this same notebook."),
+        code('''
+        if MAKE_BUNDLE and not SMOKE:
+            import zipfile
+            keep = [p for p in RUNS if os.path.basename(p) in set(R.index[(R["config"] == CHOSEN)]) | {INCUMBENT}]
+            zpath = os.path.join(RUNS_ROOT, "t4_bundle.zip")
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+                for p in keep:
+                    for root, _, files in os.walk(os.path.join(p, "export")):
+                        for f in files:
+                            full = os.path.join(root, f)
+                            z.write(full, os.path.relpath(full, RUNS_ROOT))
+            print(f"{zpath}: {len(keep)} runs, {os.path.getsize(zpath) / 2**20:.0f} MiB")
+        '''),
+    ]
+    write("f9_bench_compare.ipynb", cells)
+
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    for run, over, why in RUNS:
+        gpu = {"GPU": str(RUNS.index((run, over, why)) % 2)}
+        train_notebook(run, {**gpu, **over}, why)
+    bench_notebook()

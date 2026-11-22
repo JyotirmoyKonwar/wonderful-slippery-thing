@@ -10,15 +10,27 @@ score = 0.6 × mean F1 + 0.2 × max((1000 − runtime_s) / 1000, 0) + 0.2 × max
 
 ## Summary
 
-| Model | Params | Vuln F1 | MAT F1 | **Mean F1** | Runtime (s) | GFLOPs | F1 term | Runtime term | FLOPs term | **Score** | Δ vs baseline |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| **CodeT5-small + domain tokenizer (32k)** | 35.5M | 0.946 | 0.932 | 0.939 | 44.2 | 0.17M | 0.563 | 0.191 | 0.188 | **0.943** | **+0.213** |
-| CodeT5-small | 36M | **0.952** | 0.907 | 0.930 | 72.4 | **0.28M** | 0.558 | 0.186 | **0.181** | 0.925 | +0.195 |
-| UniXcoder-base | 126M | 0.950 | **0.919** | **0.935** | 127.3 | 1.18M | 0.561 | 0.175 | 0.121 | 0.857 | +0.127 |
-| *CodeBERT baseline* | 125M | 0.939 | 0.881 | 0.910 | 192.1 | 2.67M | 0.546 | 0.162 | 0.022 | *0.730* | — |
-| CodeT5+ 770M (full FT) | 336M (encoder) | 0.931 | 0.902 | 0.916 | 398.4 | 3.57M | 0.550 | 0.120 | 0.000 | 0.670 | −0.060 |
-| CodeT5+ 770M (LoRA) | 343M (encoder) | 0.913 | 0.910 | 0.911 | 418.4 | 3.57M | 0.547 | 0.116 | 0.000 | 0.663 | −0.067 |
-| Qwen2.5-Coder-7B (QLoRA)\* | 7B | 0.692 | 0.796 | 0.744 | 906.5 | 11.57M | 0.446 | 0.019 | 0.000 | 0.465 | n/a |
+| Model | Params | Vuln F1 | MAT F1 | **Mean F1** | Runtime (s) | GFLOPs | F1 term | Runtime term | FLOPs term | **Score** | Δ vs baseline | Score (max pad) | Score (hidden 2×) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S3 CodeT5-small KD (L4, len512, domtok) | — | 0.944 | 0.933 | 0.939 | 25.8 | 0.12M | 0.563 | 0.195 | 0.192 | **0.950** | +0.220 | 0.917 | 0.937 |
+| S3 CodeT5-small labels-only (L4, len512, domtok) | — | 0.940 | 0.933 | 0.937 | 26.2 | 0.12M | 0.562 | 0.195 | 0.192 | 0.949 | +0.219 | 0.916 | 0.936 |
+| S4 CodeT5-small labels-only (L4, len256, domtok) | — | 0.918 | 0.930 | 0.924 | 20.8 | 0.10M | 0.554 | 0.196 | 0.193 | 0.943 | +0.213 | **0.934** | 0.932 |
+| S4 CodeT5-small KD (L4, len256, domtok) | — | 0.923 | 0.924 | 0.924 | 20.4 | 0.10M | 0.554 | 0.196 | 0.193 | 0.943 | +0.213 | 0.934 | 0.932 |
+| **CodeT5-small + domain tokenizer (32k)** | 35.5M | 0.946 | 0.932 | 0.939 | 44.2 | 0.17M | 0.563 | 0.191 | 0.188 | **0.943** | **+0.213** | — | — |
+| S1 linear + CWE features, KD | — | 0.821 | 0.935 | 0.878 | 1.83 | 0.00017M | 0.527 | 0.200 | 0.200 | 0.926 | +0.196 | 0.926 | 0.926 |
+| S1 linear, KD | — | 0.819 | 0.935 | 0.877 | 0.11 | 0.00017M | 0.526 | 0.200 | 0.200 | 0.926 | +0.196 | 0.926 | 0.926 |
+| S1 linear, labels-only | — | 0.818 | 0.935 | 0.876 | 0.03 | 0.00017M | 0.526 | 0.200 | 0.200 | 0.926 | +0.196 | 0.926 | 0.926 |
+| S1 linear + CWE features, labels-only | — | 0.821 | 0.932 | 0.876 | 0.12 | 0.00017M | 0.526 | 0.200 | 0.200 | 0.926 | +0.196 | 0.926 | 0.926 |
+| CodeT5-small | 36M | **0.952** | 0.907 | 0.930 | 72.4 | **0.28M** | 0.558 | 0.186 | **0.181** | 0.925 | +0.195 | — | — |
+| S2 hybrid (wide + deep) L4, len512, KD | — | 0.934 | 0.932 | 0.933 | 36.9 | 0.44M | 0.560 | 0.193 | 0.171 | 0.923 | +0.193 | 0.886 | 0.887 |
+| S2 hybrid (wide + deep) L4, len512, labels-only | — | 0.929 | 0.933 | 0.931 | 37.7 | 0.44M | 0.559 | 0.192 | 0.171 | 0.922 | +0.192 | 0.885 | 0.885 |
+| UniXcoder-base | 126M | 0.950 | **0.919** | **0.935** | 127.3 | 1.18M | 0.561 | 0.175 | 0.121 | 0.857 | +0.127 | — | — |
+| *CodeBERT baseline* | 125M | 0.939 | 0.881 | 0.910 | 192.1 | 2.67M | 0.546 | 0.162 | 0.022 | *0.730* | — | — | — |
+| CodeT5+ 770M (full FT) | 336M (encoder) | 0.931 | 0.902 | 0.916 | 398.4 | 3.57M | 0.550 | 0.120 | 0.000 | 0.670 | −0.060 | — | — |
+| CodeT5+ 770M (LoRA) | 343M (encoder) | 0.913 | 0.910 | 0.911 | 418.4 | 3.57M | 0.547 | 0.116 | 0.000 | 0.663 | −0.067 | — | — |
+| Qwen2.5-Coder-7B (QLoRA)\* | 7B | 0.692 | 0.796 | 0.744 | 906.5 | 11.57M | 0.446 | 0.019 | 0.000 | 0.465 | n/a | — | — |
+
+Rows are sorted by score. All runtimes and scores are on the dynamic-padding path unless noted. The KD bench rows (S1–S4) were all re-timed on a Tesla T4 (see [Knowledge-distillation students](#knowledge-distillation-students-kd_bench_t4-re-timed-on-a-t4)). "Score (max pad)" is the score when every input is padded to 512, as in the official baseline. "—" means that value was not measured for that run. Params are "—" for the KD students because their notebooks do not record them. Seed 0 for every KD row.
 
 \* Qwen was scored on a random 6,000-sample subset of the test split, so it is not directly comparable.
 
@@ -136,20 +148,7 @@ Every trained student from the KD runs was reloaded and re-timed on a Tesla T4 (
 
 Naming: `L4` = encoder truncated to 4 layers, `len256`/`len512` = max input length, `domtok` = domain-trained tokenizer. Runtime is the T4 timing; the dynamic and max columns are the two padding modes (see [Measurement caveats](#measurement-caveats)). The hidden-test score assumes the hidden test is about twice the public size, so the runtime doubles.
 
-| Student | Variant | Test F1 | Vuln F1 | MAT F1 | Runtime dyn (s) | Runtime max (s) | GFLOPs (dyn) | **Score (dyn)** | Score (max) | Score (hidden) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| S3 CodeT5-small, L4, len512, domtok | kd | 0.9386 | 0.9444 | 0.9328 | 25.8 | 100.4 | 115,929 | **0.9503** | 0.9167 | 0.9374 |
-| S3 CodeT5-small, L4, len512, domtok | labels | 0.9365 | 0.9403 | 0.9326 | 26.2 | 100.3 | 115,929 | 0.9489 | 0.9155 | 0.9360 |
-| S4 CodeT5-small, L4, len256, domtok | labels | 0.9239 | 0.9179 | 0.9298 | 20.8 | 36.9 | 101,984 | 0.9433 | **0.9338** | 0.9324 |
-| S4 CodeT5-small, L4, len256, domtok | kd | 0.9236 | 0.9233 | 0.9240 | 20.4 | 36.7 | 101,984 | 0.9433 | 0.9337 | 0.9324 |
-| S1 linear + CWE features | kd | 0.8776 | 0.8206 | 0.9346 | 1.83 | 1.83 | 170.8 | 0.9262 | 0.9262 | 0.9258 |
-| S1 linear | kd | 0.8769 | 0.8193 | 0.9346 | 0.11 | 0.11 | 170.7 | 0.9261 | 0.9261 | 0.9261 |
-| S1 linear | labels | 0.8763 | 0.8175 | 0.9351 | 0.03 | 0.03 | 170.7 | 0.9258 | 0.9258 | 0.9258 |
-| S1 linear + CWE features | labels | 0.8763 | 0.8207 | 0.9319 | 0.12 | 0.12 | 170.8 | 0.9258 | 0.9258 | 0.9257 |
-| S2 hybrid (wide + deep), L4, len512 | kd | 0.9327 | 0.9336 | 0.9318 | 36.9 | 74.2 | 435,494 | 0.9232 | 0.8855 | 0.8868 |
-| S2 hybrid (wide + deep), L4, len512 | labels | 0.9310 | 0.9291 | 0.9328 | 37.7 | 74.2 | 435,494 | 0.9220 | 0.8845 | 0.8854 |
-
-Scores are on the public test split. The S1 CWE-kd runtime (1.83 s) is 15× its labels-only twin at the same model size, which points to a first-run or warm-up effect in the timing. It was not investigated.
+The full results table, including these runs, is in the [Summary](#summary). Scores are on the public test split. The S1 CWE-kd runtime (1.83 s) is 15× its labels-only twin at the same model size, which points to a first-run or warm-up effect in the timing. It was not investigated.
 
 ### KD vs labels-only (same student, seed 0)
 
