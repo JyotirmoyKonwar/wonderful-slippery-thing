@@ -24,6 +24,8 @@ score = 0.6 × mean F1 + 0.2 × max((1000 − runtime_s) / 1000, 0) + 0.2 × max
 
 **Current best submission candidate: CodeT5-small with a domain-trained tokenizer (score 0.943).** It beats the original CodeT5-small (0.925) on both F1 (+0.009) and efficiency: runtime drops from 72.4 s to 44.2 s and GFLOPs drop by 37%. It also has the highest F1 of the CodeT5-small runs. UniXcoder has the highest F1 of the other models (0.935), but its score is 0.857.
 
+**Knowledge-distillation (KD) students, re-timed on a T4:** the best run under dynamic padding is S3 KD (score 0.950, F1 0.939), which is above the candidate's 0.943. Under max padding it drops to 0.917, and S4 KD is the most balanced student (0.943 dynamic, 0.934 max). The kd7 comparison accepted no KD student over its labels-only control, so the candidate above is not replaced. See [Knowledge-distillation students](#knowledge-distillation-students-kd_bench_t4-re-timed-on-a-t4).
+
 ## Per-model details
 
 ### CodeBERT baseline — `CodeBERT_baseline.ipynb`
@@ -127,6 +129,65 @@ Runtime 418.4 s (wall time of the prediction loop) · 3,574,974.2 GFLOPs (above 
 | Average | 0.885 | 0.794 | 0.718 | 0.744 |
 
 Runtime 906.5 s (6k subset) · 11,567,300.5 GFLOPs (analytic estimate) · **score 0.4649**
+
+## Knowledge-distillation students (kd_bench_t4, re-timed on a T4)
+
+Every trained student from the KD runs was reloaded and re-timed on a Tesla T4 (Colab, 2 vCPU) with the same procedure: 30,655 test functions, 10 repetitions, fp16. Test F1 was recomputed with the dev-chosen thresholds, and it matches the training-GPU value to four decimals for every student the notebook compared. Each student is run in two variants: **kd** (trained with distillation from the teacher ensemble) and **labels** (the same student trained on hard labels only, the control). Everything is seed 0.
+
+Naming: `L4` = encoder truncated to 4 layers, `len256`/`len512` = max input length, `domtok` = domain-trained tokenizer. Runtime is the T4 timing; the dynamic and max columns are the two padding modes (see [Measurement caveats](#measurement-caveats)). The hidden-test score assumes the hidden test is about twice the public size, so the runtime doubles.
+
+| Student | Variant | Test F1 | Vuln F1 | MAT F1 | Runtime dyn (s) | Runtime max (s) | GFLOPs (dyn) | **Score (dyn)** | Score (max) | Score (hidden) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| S3 CodeT5-small, L4, len512, domtok | kd | 0.9386 | 0.9444 | 0.9328 | 25.8 | 100.4 | 115,929 | **0.9503** | 0.9167 | 0.9374 |
+| S3 CodeT5-small, L4, len512, domtok | labels | 0.9365 | 0.9403 | 0.9326 | 26.2 | 100.3 | 115,929 | 0.9489 | 0.9155 | 0.9360 |
+| S4 CodeT5-small, L4, len256, domtok | labels | 0.9239 | 0.9179 | 0.9298 | 20.8 | 36.9 | 101,984 | 0.9433 | **0.9338** | 0.9324 |
+| S4 CodeT5-small, L4, len256, domtok | kd | 0.9236 | 0.9233 | 0.9240 | 20.4 | 36.7 | 101,984 | 0.9433 | 0.9337 | 0.9324 |
+| S1 linear + CWE features | kd | 0.8776 | 0.8206 | 0.9346 | 1.83 | 1.83 | 170.8 | 0.9262 | 0.9262 | 0.9258 |
+| S1 linear | kd | 0.8769 | 0.8193 | 0.9346 | 0.11 | 0.11 | 170.7 | 0.9261 | 0.9261 | 0.9261 |
+| S1 linear | labels | 0.8763 | 0.8175 | 0.9351 | 0.03 | 0.03 | 170.7 | 0.9258 | 0.9258 | 0.9258 |
+| S1 linear + CWE features | labels | 0.8763 | 0.8207 | 0.9319 | 0.12 | 0.12 | 170.8 | 0.9258 | 0.9258 | 0.9257 |
+| S2 hybrid (wide + deep), L4, len512 | kd | 0.9327 | 0.9336 | 0.9318 | 36.9 | 74.2 | 435,494 | 0.9232 | 0.8855 | 0.8868 |
+| S2 hybrid (wide + deep), L4, len512 | labels | 0.9310 | 0.9291 | 0.9328 | 37.7 | 74.2 | 435,494 | 0.9220 | 0.8845 | 0.8854 |
+
+Scores are on the public test split. The S1 CWE-kd runtime (1.83 s) is 15× its labels-only twin at the same model size, which points to a first-run or warm-up effect in the timing. It was not investigated.
+
+### KD vs labels-only (same student, seed 0)
+
+| Student | Δ test F1 (kd − labels) | Δ score dyn | Runtime dyn kd / labels (s) |
+|---|---|---|---|
+| S1 linear | +0.0006 | +0.0003 | 0.11 / 0.03 |
+| S1 linear + CWE | +0.0013 | +0.0004 | 1.83 / 0.12 |
+| S2 hybrid | +0.0017 | +0.0012 | 36.9 / 37.7 |
+| S3 CodeT5-small, len512 | +0.0021 | +0.0014 | 25.8 / 26.2 |
+| S4 CodeT5-small, len256 | −0.0003 | 0.0000 | 20.4 / 20.8 |
+
+KD gives a small F1 gain in four of five students, and it is never larger than +0.0021. The S4 student is the only one where the gain is zero or negative.
+
+### kd7 decision (KD helps over labels-only?)
+
+The kd7 stage tests whether KD helps, using 2,000 bootstrap resamples and P_MAX = 0.05 as the threshold for the `kd_helps_p` value. Its columns are reported as they were written by the notebook. kd7 was run for the S1–S3 set and separately for S4, so each row is judged against its own run set.
+
+| Student | Test F1 (kd) | kd_helps p | Dev gain | Beats 0.9248 on both paddings | Accepted |
+|---|---|---|---|---|---|
+| S1 linear | 0.8769 | 0.9625 | −0.0054 | yes | no |
+| S1 linear + CWE | 0.8776 | 0.9835 | −0.0058 | yes | no |
+| S2 hybrid | 0.9327 | 0.1990 | +0.0011 | no | no |
+| S3 CodeT5-small, len512 | 0.9386 | 0.0945 | +0.0010 | no | no |
+| S4 CodeT5-small, len256 | 0.9236 | 0.3180 | +0.0007 | yes | no |
+
+None of the KD students is accepted. The smallest `kd_helps_p` is 0.095 (S3), above the 0.05 threshold, and none of the dev gains is large enough to change this.
+
+### Training GPU vs T4
+
+The students were trained on an NVIDIA RTX PRO 6000 Blackwell, and their runtime was re-measured on a T4. F1 is unchanged. Runtime on the T4 is about 2.0–2.4× the training-GPU value (dynamic padding):
+
+| Student | Variant | Runtime dyn, training GPU (s) | Runtime dyn, T4 (s) |
+|---|---|---|---|
+| S2 hybrid | kd / labels | 18.5 / 18.3 | 36.9 / 37.7 |
+| S3 CodeT5-small, len512 | kd / labels | 11.6 / 11.6 | 25.8 / 26.2 |
+| S4 CodeT5-small, len256 | kd / labels | 8.6 / 9.0 | 20.4 / 20.8 |
+
+The score on the T4 is the one recorded above, since the leaderboard runs on a T4.
 
 ## Observations
 
