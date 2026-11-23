@@ -289,6 +289,215 @@ class PaddingRobust(nn.Module):
         return out
 
 
+class PackedT5(nn.Module):
+    """Inference-only re-implementation of Classifier's forward (T5 encoder -> masked mean pooling
+    -> head) that does not run padding through the linear layers. Same inputs/outputs as
+    PaddingRobust, and like it the result does not depend on how the caller pads or batches.
+
+    * Every linear layer (q/k/v fused into one matmul, o, wi, wo) runs once per call on the packed
+      [real tokens, d_model] matrix of the whole batch: no padding FLOPs, and 6 matmuls per layer
+      instead of 6 per length bin.
+    * Only attention is padded: rows are sorted and split into `bin_width`-token length bins
+      (as in PaddingRobust), each bin attends over its own longest row.
+    * The relative position bias + key mask are built once per bin and reused by every layer
+      (as T5 does), the attention math (no 1/sqrt(d) scaling, fp32 softmax) is HF's eager path.
+    Shares the classifier's parameters (q/k/v are concatenated once at construction, so rebuild it
+    after changing weights). Works for width-pruned encoders (any num_heads / d_ff).
+    check_equivalence() compares it with the plain classifier in fp32."""
+
+    def __init__(self, clf, max_len=512, chunk_tokens=32768, max_rows=1024, bin_width=32):
+        super().__init__()
+        enc = clf.encoder
+        self.clf, self.max_len, self.chunk_tokens, self.max_rows = clf, max_len, chunk_tokens, max_rows
+        self.bin_width = bin_width
+        self.emb = enc.get_input_embeddings()
+        self.att0 = enc.encoder.block[0].layer[0].SelfAttention     # owns the relative position bias
+        self.H, self.dk = self.att0.n_heads, self.att0.key_value_proj_dim
+        self.blocks = []
+        for b in enc.encoder.block:
+            sa, ff = b.layer[0], b.layer[1]
+            a = sa.SelfAttention
+            assert a.n_heads == self.H and not getattr(ff, "DenseReluDense").__class__.__name__.endswith("Gated"), \
+                "PackedT5 expects uniform heads and a non-gated FFN"
+            wqkv = torch.cat([a.q.weight, a.k.weight, a.v.weight], 0).detach()
+            self.blocks.append(dict(ln1=sa.layer_norm, wqkv=wqkv, wo=a.o.weight, ln2=ff.layer_norm,
+                                    wi=ff.DenseReluDense.wi.weight, wo2=ff.DenseReluDense.wo.weight))
+        self.ln_f = enc.encoder.final_layer_norm
+        self._bias = {}
+
+    @staticmethod
+    def _rms(ln, x):
+        var = x.float().pow(2).mean(-1, keepdim=True)
+        return ln.weight * (x * torch.rsqrt(var + ln.variance_epsilon))
+
+    def _pos_bias(self, m, device):
+        k = (m, device)
+        if k not in self._bias:
+            with torch.autocast(device_type=device.type, enabled=False):
+                self._bias[k] = self.att0.compute_bias(m, m, device=device).float()   # [1, H, m, m]
+        return self._bias[k]
+
+    def forward(self, input_ids, attention_mask):
+        dev = input_ids.device
+        B, T = input_ids.shape
+        am = attention_mask
+        lengths = am.sum(1)
+        pos = torch.arange(T, device=dev)
+        if not bool((am.bool() == (pos.unsqueeze(0) < lengths.unsqueeze(1))).all()):
+            perm = torch.argsort((am == 0).to(torch.int8), dim=1, stable=True)
+            input_ids, am = input_ids.gather(1, perm), am.gather(1, perm)
+        M = self.max_len
+        L = lengths.clamp(min=1).cpu()
+        order = torch.argsort(L, descending=True, stable=True)
+        Ls = L[order]
+        Lc = Ls.clamp(max=M)                                   # lengths after the tokenizer-style cut
+        # ---- bins of sorted rows (identical rule to PaddingRobust)
+        Lb = Lc.tolist()
+        chunks, s = [], 0
+        while s < B:
+            mm = Lb[s]
+            n = max(1, min(self.max_rows, self.chunk_tokens // mm, B - s))
+            if self.bin_width:
+                b, k = (mm - 1) // self.bin_width, 1
+                while k < n and (Lb[s + k] - 1) // self.bin_width == b:
+                    k += 1
+                n = k
+            chunks.append((s, n, mm))
+            s += n
+        # ---- packed token ids (sorted rows, real tokens only, cut like the tokenizer)
+        ids_s = input_ids.index_select(0, order.to(dev))[:, :min(T, M)].clone()
+        long = Ls > M
+        if bool(long.any()):
+            ii_full = input_ids.index_select(0, order.to(dev))
+            last = ii_full.gather(1, (Ls.to(dev) - 1).clamp(min=0).unsqueeze(1)).squeeze(1)
+            lm = long.to(dev)
+            ids_s[lm, M - 1] = last[lm]
+        Lc_d = Lc.to(dev)
+        valid = torch.arange(ids_s.shape[1], device=dev).unsqueeze(0) < Lc_d.unsqueeze(1)   # [B, Tm]
+        x = self.emb(ids_s[valid]).float()                     # [N, d], fp32 residual stream (as HF)
+        N = x.shape[0]
+        offs = torch.cumsum(torch.cat([Lc.new_zeros(1), Lc]), 0).tolist()   # token offset per sorted row
+        # per chunk: gather index into packed (+1 zero row at N for padding), valid mask, bias+mask
+        plan = []
+        for s, n, m in chunks:
+            v = valid[s:s + n, :m]
+            g = torch.full((n, m), N, dtype=torch.long, device=dev)
+            g[v] = torch.arange(offs[s], offs[s + n], device=dev)
+            neg = torch.finfo(torch.float32).min
+            mask = torch.zeros((n, 1, 1, m), device=dev).masked_fill(~v[:, None, None, :], neg)
+            plan.append((g.view(-1), v.reshape(-1).nonzero().squeeze(1), offs[s], offs[s + n], n, m,
+                         (self._pos_bias(m, dev) + mask).expand(n, self.H, m, m)))
+        H, dk = self.H, self.dk
+        for blk in self.blocks:
+            h = self._rms(blk["ln1"], x)
+            qkv = F.linear(h, blk["wqkv"])                     # [N, 3*H*dk]
+            qkv = torch.cat([qkv, qkv.new_zeros(1, qkv.shape[1])], 0)
+            att = qkv.new_empty((N, H * dk))
+            for g, v, t0, t1, n, m, bias in plan:
+                q, k, vv = qkv.index_select(0, g).view(n, m, 3, H, dk).permute(2, 0, 3, 1, 4)
+                o = F.scaled_dot_product_attention(q, k, vv, attn_mask=bias.to(q.dtype), scale=1.0)
+                att[t0:t1] = o.transpose(1, 2).reshape(n * m, H * dk).index_select(0, v)
+            x = x + F.linear(att, blk["wo"])
+            h = self._rms(blk["ln2"], x)
+            x = x + F.linear(F.relu(F.linear(h, blk["wi"])), blk["wo2"])
+        x = self._rms(self.ln_f, x)
+        row = torch.repeat_interleave(torch.arange(B, device=dev), Lc_d)
+        pooled = x.new_zeros((B, x.shape[1])).index_add_(0, row, x.float()) / Lc_d.unsqueeze(1).to(x.dtype)
+        z = self.clf.head(pooled)
+        out = torch.empty_like(z)
+        out[order.to(dev)] = z
+        return out
+
+
+# ============================================================================ structured pruning
+def taylor_importance(clf, seqs, Y, pad_id, device, n_batches=200, bs=32, seed=0, Z=None, alpha=(1.0, 1.0), T=2.0):
+    """First-order Taylor importance of structured groups, from the task loss on random train rows:
+    per batch, s_group = (sum over the group's weights of w * dL/dw)^2, summed over batches
+    (= the squared first-order estimate of the loss change when the group is zeroed).
+      ffn[l, j]  FFN neuron j of block l: row j of wi and column j of wo
+      head[h]    head h, summed over all blocks (q/k/v rows and o columns of that head).
+                 Heads are pruned with the SAME index set in every block, because T5 computes the
+                 relative position bias once (block 0) and every block reuses it per head.
+    Runs in fp32 with dropout off. Z (teacher logits) optional, as in kd_loss."""
+    was = clf.training
+    clf.eval()
+    blocks = clf.encoder.encoder.block
+    a0 = blocks[0].layer[0].SelfAttention
+    H, dk = a0.n_heads, a0.key_value_proj_dim
+    ffn = torch.zeros(len(blocks), blocks[0].layer[1].DenseReluDense.wi.weight.shape[0], dtype=torch.float64)
+    head = torch.zeros(H, dtype=torch.float64)
+    rng = np.random.default_rng(seed)
+    Yt = torch.as_tensor(np.asarray(Y, np.float32))
+    for _ in range(n_batches):
+        ids = rng.choice(len(seqs), bs, replace=False)
+        ii, am = collate(seqs, ids, pad_id, device)
+        clf.zero_grad(set_to_none=True)
+        zt = None if Z is None else torch.as_tensor(np.asarray(Z, np.float32)[ids]).to(device)
+        kd_loss(clf(ii, am).float(), Yt[ids].to(device), zt, alpha, T).backward()
+        with torch.no_grad():
+            for l, b in enumerate(blocks):
+                d = b.layer[1].DenseReluDense
+                s = (d.wi.weight * d.wi.weight.grad).sum(1) + (d.wo.weight * d.wo.weight.grad).sum(0)
+                ffn[l] += s.double().cpu() ** 2
+                a = b.layer[0].SelfAttention
+                s = sum((lin.weight * lin.weight.grad).view(H, dk, -1).sum((1, 2)) for lin in (a.q, a.k, a.v))
+                s = s + (a.o.weight * a.o.weight.grad).view(-1, H, dk).sum((0, 2))
+                head += s.double().cpu() ** 2
+    clf.zero_grad(set_to_none=True)
+    clf.train(was)
+    return {"ffn": ffn, "head": head}
+
+
+def _sub_linear(lin, rows=None, cols=None):
+    W = lin.weight.data
+    if rows is not None:
+        W = W[rows]
+    if cols is not None:
+        W = W[:, cols]
+    new = nn.Linear(W.shape[1], W.shape[0], bias=lin.bias is not None).to(W.device, W.dtype)
+    new.weight.data.copy_(W)
+    if lin.bias is not None:
+        new.bias.data.copy_(lin.bias.data if rows is None else lin.bias.data[rows])
+    return new
+
+
+def prune_encoder(enc, imp, d_ff=None, n_heads=None):
+    """Structured width pruning of a T5 encoder, in place: keep the `d_ff` most important FFN
+    neurons of every block and the `n_heads` most important heads (same set in every block; the
+    relative position bias keeps those heads' columns). Uniform widths, so config.d_ff /
+    config.num_heads describe the result and save_pretrained / from_pretrained just work.
+    Returns the kept indices."""
+    blocks = enc.encoder.block
+    a0 = blocks[0].layer[0].SelfAttention
+    H, dk = a0.n_heads, a0.key_value_proj_dim
+    kept = {}
+    if d_ff and d_ff < blocks[0].layer[1].DenseReluDense.wi.weight.shape[0]:
+        kept["ffn"] = []
+        for l, b in enumerate(blocks):
+            d = b.layer[1].DenseReluDense
+            keep = torch.sort(torch.topk(imp["ffn"][l], d_ff).indices).values.to(d.wi.weight.device)
+            d.wi, d.wo = _sub_linear(d.wi, rows=keep), _sub_linear(d.wo, cols=keep)
+            kept["ffn"].append(keep.tolist())
+        enc.config.d_ff = d_ff
+    if n_heads and n_heads < H:
+        keep_h = torch.sort(torch.topk(imp["head"], n_heads).indices).values
+        dev = a0.q.weight.device
+        cols = torch.cat([torch.arange(h * dk, (h + 1) * dk) for h in keep_h.tolist()]).to(dev)
+        for b in blocks:
+            a = b.layer[0].SelfAttention
+            a.q, a.k, a.v = (_sub_linear(x, rows=cols) for x in (a.q, a.k, a.v))
+            a.o = _sub_linear(a.o, cols=cols)
+            a.n_heads, a.inner_dim = n_heads, n_heads * dk
+            if a.has_relative_attention_bias:
+                old = a.relative_attention_bias
+                new = nn.Embedding(old.num_embeddings, n_heads).to(dev, old.weight.dtype)
+                new.weight.data.copy_(old.weight.data[:, keep_h.to(dev)])
+                a.relative_attention_bias = new
+        enc.config.num_heads = n_heads
+        kept["heads"] = keep_h.tolist()
+    return kept
+
+
 def check_equivalence(clf, robust, seqs, pad_id, device, n=64, max_len=512, seed=0):
     """Max |logit difference| between the plain classifier on max_len-padded input and the
     PaddingRobust wrapper on the same input (shuffled order), in fp32 without autocast.

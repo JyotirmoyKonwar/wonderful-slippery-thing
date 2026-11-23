@@ -30,6 +30,20 @@ RUNS = [
      "L2 with distillation from the existing kd3 teacher-ensemble soft targets: does KD rescue the smallest student?"),
 ]
 
+# f2: structured width pruning of the fine-tuned S3 (4 blocks) + recovery fine-tune. Counted GFLOPs per token
+# per block are proportional to 4*H*64 (q,k,v,o) + 2*d_ff: 6144 for S3 (H=8, d_ff=2048).
+PR = dict(INIT="prune", **{k: v for k, v in FT.items() if k != "INIT"})
+PRUNE_RUNS = [
+    ("L4_prune_f1024_h8_s0", dict(FFN=1024, HEADS=8, **PR), "S3 with half the FFN neurons in every block: -33% counted FLOPs."),
+    ("L4_prune_f512_h8_s0", dict(FFN=512, HEADS=8, **PR), "S3 with a quarter of the FFN neurons: -50% counted FLOPs (same as L2)."),
+    ("L4_prune_f1024_h4_s0", dict(FFN=1024, HEADS=4, **PR), "Half the FFN neurons and half the heads: -50% counted FLOPs (same as L2)."),
+    ("L4_prune_f512_h4_s0", dict(FFN=512, HEADS=4, **PR), "A quarter of the FFN neurons and half the heads: -67% counted FLOPs."),
+    ("L4_prune_f512_h6_s0", dict(FFN=512, HEADS=6, **PR),
+     "A quarter of the FFN neurons, 6 of 8 heads: -58% counted FLOPs (zero-shot, heads hurt more than FFN neurons)."),
+    ("L4_prune_f512_h4_skd_s0", dict(FFN=512, HEADS=4, SELF_KD=True, **PR),
+     "f512_h4 recovered with distillation from the unpruned S3 itself (teacher logits take ~1 min, no 5-hour pipeline)."),
+]
+
 KERNEL = {"display_name": "Python 3", "language": "python", "name": "python3"}
 
 
@@ -73,17 +87,21 @@ print("reads  :", OLD_RUNS or "-", "(read only)")
 '''
 
 
-def train_notebook(run, over, why):
+def train_notebook(run, over, why, prefix="f1_train_"):
     s = dict(LAYERS=4, INIT="pretrained", KD=False, SEED=0, EPOCHS=5, LR=1e-4, HEAD_LR=1e-3, EMB_LR=5e-4,
-             GPU="0")
+             GPU="0", FFN=0, HEADS=0, SELF_KD=False)
     s.update(over)
     settings = f'''
     # SETTINGS ({run})
     LAYERS     = {s["LAYERS"]}           # encoder blocks kept (CodeT5-small has 6; the incumbent S3 has 4)
     # INIT: "pretrained" = first LAYERS blocks of Salesforce/codet5-small + FVT embeddings
     #       "s3"         = first LAYERS blocks (+ embeddings, head) of the fine-tuned S3 labels-only student
+    #       "prune"      = like "s3", then structured width pruning (FFN neurons, heads) by Taylor importance
     INIT       = "{s["INIT"]}"
+    FFN, HEADS = {s["FFN"]}, {s["HEADS"]}     # prune only: FFN neurons / heads kept per block (S3: 2048 / 8)
+    PRUNE_BATCHES = 200         # prune only: train batches of 32 used to score importance
     KD         = {s["KD"]}          # True: distil from the kd3 teacher-ensemble soft targets (as in kd6)
+    SELF_KD    = {s["SELF_KD"]}          # prune only: distil from the unpruned S3 student itself
     SEED       = {s["SEED"]}
     EPOCHS, BS = {s["EPOCHS"]}, 32
     LR, HEAD_LR, EMB_LR = {s["LR"]}, {s["HEAD_LR"]}, {s["EMB_LR"]}   # encoder / head / embedding table
@@ -102,7 +120,7 @@ def train_notebook(run, over, why):
     '''
     cells = [
         md(f'''
-        # f1 · {run}
+        # {prefix.split("_")[0]} · {run}
 
         {why}
 
@@ -122,8 +140,8 @@ def train_notebook(run, over, why):
 
         Headless, so a closed SSH session doesn't kill it (inside `tmux`):
 
-            jupyter nbconvert --to notebook --execute {"f1_train_" + run}.ipynb \\
-                --output {"f1_train_" + run}.out.ipynb --ExecutePreprocessor.timeout=-1
+            jupyter nbconvert --to notebook --execute {prefix + run}.ipynb \\
+                --output {prefix + run}.out.ipynb --ExecutePreprocessor.timeout=-1
         '''),
         md("## Settings"),
         code(settings),
@@ -133,7 +151,8 @@ def train_notebook(run, over, why):
         code(LIB),
         md("## Data and tokenizer"),
         code('''
-        CONFIG = f"L{LAYERS}_{INIT}" + ("_kd" if KD else "")
+        CONFIG = (f"L{LAYERS}_prune_f{FFN}_h{HEADS}" if INIT == "prune" else f"L{LAYERS}_{INIT}") + \
+                 ("_kd" if KD else "") + ("_skd" if SELF_KD else "")
         RUN = f"{CONFIG}_s{SEED}"
         OUT = os.path.join(RUNS_ROOT, RUN)
         guard_path(OUT, OLD_RUNS)
@@ -171,7 +190,7 @@ def train_notebook(run, over, why):
             W = fvt_embeddings(old, codet5_bpe(BASE_ID), tok)
             emb = nn.Embedding(W.shape[0], W.shape[1]); emb.weight.data.copy_(W)
             model.encoder.set_input_embeddings(emb); model.encoder.config.vocab_size = W.shape[0]
-        elif INIT == "s3":
+        elif INIT in ("s3", "prune"):
             model = make_classifier(build_encoder(os.path.join(S3_DIR, "encoder")))
             model.head.load_state_dict(torch.load(os.path.join(S3_DIR, "head.pt"), map_location="cpu"))
             truncate_layers(model.encoder, LAYERS)
@@ -179,12 +198,30 @@ def train_notebook(run, over, why):
         else:
             raise ValueError(INIT)
         model = model.to(device)
+        Ztr = None
+        if INIT == "prune":
+            if SELF_KD:   # teacher = the unpruned S3 student, logits on the train rows (before pruning it)
+                t = time.time()
+                Ztr = predict_logits(PackedT5(model, MAXLEN), S_tr, PAD, device, amp, bs=600)
+                print(f"self-KD teacher logits on {len(S_tr)} train rows in {time.time() - t:.0f}s")
+            imp_path = os.path.join(OUT, "importance.pt")   # reused on resume, so the kept units don't change
+            if os.path.exists(imp_path):
+                imp = torch.load(imp_path)
+            else:
+                t = time.time()
+                imp = taylor_importance(model, S_tr, Ytr, PAD, device, n_batches=8 if SMOKE else PRUNE_BATCHES,
+                                        seed=SEED)
+                torch.save(imp, imp_path)
+                print(f"Taylor importance in {time.time() - t:.0f}s")
+            print("head importance share:", (imp["head"] / imp["head"].sum()).numpy().round(3))
+            kept = prune_encoder(model.encoder, imp, FFN, HEADS)
+            save_json(kept, os.path.join(OUT, "pruned_units.json"))
+            print(f"pruned to d_ff={model.encoder.config.d_ff}, heads={model.encoder.config.num_heads}")
         print(f"model: {n_layers(model.encoder)} blocks, {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params "
               f"(embedding {model.encoder.get_input_embeddings().weight.numel() / 1e6:.1f}M)")
         '''),
         md("## Soft targets (KD only)"),
         code('''
-        Ztr = None
         if KD:
             st_path = os.path.join(OLD_RUNS, SOFT_TARGETS)
             st = np.load(st_path)
@@ -209,19 +246,22 @@ def train_notebook(run, over, why):
         code('''
         model.eval()
         robust = PaddingRobust(model, MAXLEN).eval()
-        Pdev = sigmoid(predict_logits(robust, S_dev, PAD, device, amp, bs=600))
+        packed = PackedT5(model, MAXLEN).eval()     # same logits, no padding in the linear layers
+        Pdev = sigmoid(predict_logits(packed, S_dev, PAD, device, amp, bs=600))
         thr = best_thresholds(Ydev, Pdev)
         S_te = pretokenize(tok, d["Xte"], MAXLEN)
-        Pte = sigmoid(predict_logits(robust, S_te, PAD, device, amp, bs=600))
+        Pte = sigmoid(predict_logits(packed, S_te, PAD, device, amp, bs=600))
         res_dev, res_te = scores(Ydev, Pdev, thr), scores(d["Yte"], Pte, thr)
-        eq = check_equivalence(model, robust, S_te, PAD, device, max_len=MAXLEN)
-        print(f"thresholds {thr} | PaddingRobust vs plain (fp32, padded to {MAXLEN}): max |dlogit| = {eq:.2e}")
-        assert eq < 1e-3, "PaddingRobust changed the predictions"
+        eq = max(check_equivalence(model, robust, S_te, PAD, device, max_len=MAXLEN),
+                 check_equivalence(model, packed, S_te, PAD, device, max_len=MAXLEN))
+        print(f"thresholds {thr} | PaddingRobust/PackedT5 vs plain (fp32, padded to {MAXLEN}): max |dlogit| = {eq:.2e}")
+        assert eq < 1e-3, "a wrapper changed the predictions"
         print("dev:"); print(score_table(res_dev))
         print("validation (public test split):"); print(score_table(res_te))
 
         best = json.load(open(os.path.join(OUT, "best.json")))
-        cfg = dict(name=RUN, config=CONFIG, layers=LAYERS, init=INIT, kd=KD, seed=SEED, max_len=MAXLEN,
+        cfg = dict(name=RUN, config=CONFIG, layers=LAYERS, init=INIT, kd=KD, self_kd=SELF_KD, seed=SEED, max_len=MAXLEN,
+                   d_ff=model.encoder.config.d_ff, num_heads=model.encoder.config.num_heads,
                    thresholds=thr, normalize_whitespace=True, chunk_tokens=robust.chunk_tokens,
                    max_rows=robust.max_rows, bin_width=robust.bin_width)
         np.save(os.path.join(OUT, "dev_probs.npy"), Pdev.astype(np.float32))
@@ -238,7 +278,7 @@ def train_notebook(run, over, why):
         print(f"== {RUN} done: dev mean F1 {res_dev['Average']['f1']:.4f} | validation mean F1 {res_te['Average']['f1']:.4f}")
         '''),
     ]
-    write(f"f1_train_{run}.ipynb", cells)
+    write(f"{prefix}{run}.ipynb", cells)
 
 
 def bench_notebook():
@@ -279,8 +319,9 @@ def bench_notebook():
             "kd_student_S3_codet5s_L4_len512_domtok_kd_seed0": ("L4_pretrained_kd", 0),
         }
         INCUMBENT = "L4_pretrained_s0"   # current best: S3 labels-only, seed 0
-        MODES     = ["sorted600", "max600"]   # add "dynamic64" to reproduce the RESULTS.md timing
-        SELECT_MODE = "sorted600"        # inference mode used for the decision
+        # "<wrapper>:<mode>": wrapper = packed (PackedT5, no padding in the linear layers) or robust (PaddingRobust)
+        MODES     = ["packed:sorted600", "packed:max600", "robust:sorted600"]   # add ":dynamic64" for RESULTS.md timing
+        SELECT_MODE = "packed:sorted600"   # inference used for the decision
         REPS      = 10
         BENCH     = True     # False: F1 only (no timing)
         TIME_PLAIN = True    # also time the incumbent WITHOUT the wrapper, every input padded to 512 (batches of 64)
@@ -353,24 +394,27 @@ def bench_notebook():
             name, ml = cfg["name"], cfg["max_len"]
             S_dev, S_te = tokenised(tok, path, ml)
             robust = PaddingRobust(clf, ml).eval()
-            Pdev = sigmoid(predict_logits(robust, S_dev, tok.pad_token_id, device, amp, bs=600))
+            wrap = {"robust": robust, "packed": PackedT5(clf, ml).eval()}
+            Pdev = sigmoid(predict_logits(wrap["packed"], S_dev, tok.pad_token_id, device, amp, bs=600))
             thr = best_thresholds(Ydev, Pdev)
             r_dev = scores(Ydev, Pdev, thr)
-            eq = check_equivalence(clf, robust, S_te, tok.pad_token_id, device, max_len=ml)
+            eq = max(check_equivalence(clf, w, S_te, tok.pad_token_id, device, max_len=ml) for w in wrap.values())
             row = dict(run=name, config=cfg["config"], seed=cfg["seed"], layers=cfg["layers"],
+                       d_ff=clf.encoder.config.d_ff, heads=clf.encoder.config.num_heads,
                        params_m=sum(p.numel() for p in clf.parameters()) / 1e6, thr=thr, eq_max_diff=eq,
                        dev_vuln=r_dev["Vulnerability"]["f1"], dev_mat=r_dev["MAT"]["f1"], dev_f1=r_dev["Average"]["f1"])
             Pte = None
             if BENCH:
                 for mode in MODES:
-                    P, rt, gf = benchmark(robust, S_te, tok.pad_token_id, device, amp, mode, reps, ml)
+                    w, m_ = mode.split(":")
+                    P, rt, gf = benchmark(wrap[w], S_te, tok.pad_token_id, device, amp, m_, reps, ml)
                     Pte = P if Pte is None else Pte
                     row[f"{mode}_runtime"], row[f"{mode}_gflops"] = rt, gf
                 if name == INCUMBENT and TIME_PLAIN:
                     _, rt, gf = benchmark(clf, S_te, tok.pad_token_id, device, amp, "max64", reps, ml)
                     row["max_plain_runtime"], row["max_plain_gflops"] = rt, gf
             if Pte is None:
-                Pte = sigmoid(predict_logits(robust, S_te, tok.pad_token_id, device, amp, bs=600))
+                Pte = sigmoid(predict_logits(wrap["packed"], S_te, tok.pad_token_id, device, amp, bs=600))
             r_te = scores(d["Yte"], Pte, thr)
             row.update(val_vuln=r_te["Vulnerability"]["f1"], val_mat=r_te["MAT"]["f1"], val_f1=r_te["Average"]["f1"])
             probs[name] = (Pdev, thr)
@@ -378,7 +422,7 @@ def bench_notebook():
             print(f"{name:24s} dev {row['dev_f1']:.4f} val {row['val_f1']:.4f} eq {eq:.1e} " + " ".join(
                 f"| {m} {row.get(m + '_runtime', float('nan')):.1f}s {row.get(m + '_gflops', float('nan')):,.0f} GF"
                 for m in (MODES if BENCH else [])), flush=True)
-            del clf, robust; gc.collect()
+            del clf, robust, wrap; gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
         R = pd.DataFrame(rows_out).set_index("run")
@@ -472,7 +516,6 @@ def bench_notebook():
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
-    for run, over, why in RUNS:
-        gpu = {"GPU": str(RUNS.index((run, over, why)) % 2)}
-        train_notebook(run, {**gpu, **over}, why)
+    for i, (run, over, why) in enumerate(RUNS + PRUNE_RUNS):
+        train_notebook(run, {"GPU": str(i % 2), **over}, why, prefix="f2_prune_" if over.get("INIT") == "prune" else "f1_train_")
     bench_notebook()

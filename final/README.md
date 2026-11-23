@@ -34,6 +34,40 @@ Shorter inputs are not in the sweep. 384 tokens would save only 2.7% of compute 
 Exchange rate for judging a cut: halving compute at equal F1 is worth about +0.006 (public) /
 +0.013 (hidden at 2×). Losing 0.01 mean F1 costs 0.006.
 
+## f2: making L4 itself cheaper (packed forward + structured pruning)
+
+Where L4's counted FLOPs go (torch profiler, 600 public rows): **100% are `aten::mm` in the linear
+layers**; SDPA attention is not counted. Per block, q/k/v/o are 1/3 and the FFN 2/3. PaddingRobust
+spent about 10% extra on padding inside its 32-token bins.
+
+* **`PackedT5`** (`flib.py`): same weights and logits as the plain model (max |dlogit| 5e-6 in fp32,
+  also with >512-token and left-padded input). Every linear layer runs once per call on the packed
+  real tokens of the whole batch (q/k/v fused); only attention is padded, per length bin, via SDPA.
+  On CPU: **−9.1% counted GFLOPs and −64% ops** per 600-row batch compared with PaddingRobust. Fewer
+  ops matter on a T4 because the profiler sits inside the timed region. No retraining: f9 now
+  scores and times every run with it (`packed:*` modes) and keeps `robust:sorted600` for comparison.
+* **Structured width pruning** (`taylor_importance`, `prune_encoder`): first-order Taylor scores on
+  train rows, then keep the top FFN neurons per block and the top heads (same heads in every
+  block, since T5 shares the block-0 relative position bias). Widths stay uniform, so the export
+  loads with `T5EncoderModel.from_pretrained`. Each `f2_prune_*` run starts from S3, prunes and
+  fine-tunes for 3 epochs at half LR (the `_s3` recipe).
+
+Zero-shot check before any recovery training (CPU, 1,500 dev rows, so noisy):
+
+| Pruned S3 | Counted GFLOPs | Dev vuln F1 | Dev MAT F1 |
+|---|---|---|---|
+| none | 100% | 0.938 | 0.894 |
+| FFN 1024, 8 heads | 67% | 0.940 | 0.894 |
+| FFN 512, 8 heads | 50% | 0.922 | 0.894 |
+| FFN 1024, 4 heads | 50% | 0.773 | 0.875 |
+| FFN 512, 4 heads | 33% | 0.758 | 0.870 |
+
+FFN neurons are very redundant. Heads are not: one head holds 56% of the head importance.
+The L2 student (also 50% of the compute) lost 0.012 dev F1, which is the bar to beat.
+
+Run them like the f1 notebooks: `bash run_parallel.sh f2_prune_*.ipynb`. They read only the S3
+student under `OLD_RUNS`. Then re-run f9.
+
 ## Running on the server
 
 1. Copy `final/notebooks/` and `final/run_parallel.sh` to a folder of your choice on the
