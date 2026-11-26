@@ -65,36 +65,38 @@ Zero-shot check before any recovery training (CPU, 1,500 dev rows, so noisy):
 FFN neurons are very redundant. Heads are not: one head holds 56% of the head importance.
 The L2 student (also 50% of the compute) lost 0.012 dev F1, which is the bar to beat.
 
-Run them like the f1 notebooks: `bash run_parallel.sh f2_prune_*.ipynb`. They read only the S3
-student under `OLD_RUNS`. Then re-run f9.
+Run them like the f1 notebooks (see *Running on Colab*). They read only the S3 student under
+`OLD_RUNS`. Then re-run f9.
 
-## Running on the server
+## Running on Colab
 
-1. Copy `final/notebooks/` and `final/run_parallel.sh` to a folder of your choice on the
-   server. They only **read** `/scratch/user4/code_classification/kd_work/runs` (the S3 tokenizer,
-   the S3 weights for the `_s3` runs, and the kd3 soft targets for the KD run). Every output goes
-   to `final_runs/` next to the notebooks, and a guard refuses to write inside the old runs folder.
-2. In each notebook's settings, check `GPU` (they alternate 0/1 by default; both GPUs are shared)
-   and `HF_TOKEN` (or export `HF_TOKEN`). Optional: run one with `SMOKE = True` first (a few
-   minutes, writes to `final_runs_smoke/`).
-3. Start them all, inside `tmux`:
+1. **Drive layout.** Every notebook mounts Drive. It reads from `OLD_RUNS` and writes to `RUNS_ROOT`:
 
-       bash run_parallel.sh            # JUPYTER=/path/to/venv/bin/jupyter if needed
+       MyDrive/nlbse27_runs/kd_work_runs/    <- copy from the server's kd_work/runs (READ ONLY):
+           kd_student_S3_codet5s_L4_len512_domtok_labels_seed0/   (tokenizer/, encoder/, head.pt, student_result.json)
+           kd_student_S3_codet5s_L4_len512_domtok_kd_seed0/       (only for f9's legacy comparison)
+           kd3_soft_targets/soft_targets.npz                      (only for L2_pretrained_kd)
+       MyDrive/nlbse27_runs/final/           <- outputs, one folder per run
 
-   Or open each in Jupyter and choose Run All. Follow progress with
-   `tail -f final_runs/<run>/train.log`. A run resumes from `last.pt` if it dies; a finished
-   run is not retrained.
-4. When all seven have finished, run `f9_bench_compare.ipynb` with the GPU as free as you can.
-   It writes `final_runs/f9_runs.csv`, `f9_decision.json` and `t4_bundle.zip`.
-5. If the chosen configuration has only one seed, set `SEED = 1` (then `2`) in its f1 notebook,
-   run it, and re-run f9.
-6. For leaderboard-grade runtime, upload `t4_bundle.zip` to Colab or Kaggle (T4), unzip it to
-   `final_runs/`, set `OLD_RUNS = ""` in f9 and run it there. GFLOPs are exact anywhere. Off a T4,
-   f9 estimates runtime from GFLOPs, scaled from S3's measured T4 numbers.
+   The f1 runs already trained on the server are reused by f9 if you copy each
+   `final_runs/<run>/export/` to `MyDrive/nlbse27_runs/final/<run>/export/`.
+2. Use a **T4 runtime**. A notebook stops with an error if it finds no GPU, rather than training on the
+   CPU. Add `HF_TOKEN` in the settings cell or Colab secrets. You can run one notebook with
+   `SMOKE = True` first as a few-minute check.
+3. Open each `f2_prune_*` notebook (and any `f1_train_*` not done yet) and choose *Run all*. Run them
+   one after another, or in separate runtimes at the same time. After a disconnect, *Run all* again:
+   training resumes from `last.pt` on Drive, and finished runs are skipped. Progress is in
+   `RUNS_ROOT/<run>/train.log`.
+4. Run `f9_bench_compare` last, alone on a T4. On a T4 the runtime is measured, so no bundle is
+   needed. On another GPU (L4/A100) it is estimated from GFLOPs. Set `MAKE_BUNDLE = True` there and
+   re-time the bundle on a T4.
+5. If the chosen configuration has only one seed, set `SEED = 1` (then `2`) in its notebook, run
+   it, and re-run f9.
 
-**Resources (estimates).** Per run: about 4–6 GB of GPU memory, 3–4 GB RAM and 1 CPU core. Alone
-on a GPU, the 4-layer run took 31–40 min (5 epochs). With seven runs sharing two busy GPUs, expect
-a few hours for the whole sweep.
+**Time on a T4 (estimate).** Training is roughly 2–3× slower than on the RTX PRO 6000: about
+60–90 min per 4-block 5-epoch run, and 35–50 min per 3-epoch `f2_prune` run. All six prune runs are
+about 4–5 h, which takes more than one free-tier session; resuming takes care of that.
+`run_parallel.sh` is only for a multi-GPU server.
 
 ## How the choice is made (f9)
 

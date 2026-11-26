@@ -12,6 +12,7 @@ score = 0.6 × mean F1 + 0.2 × max((1000 − runtime_s) / 1000, 0) + 0.2 × max
 
 | Model | Params | Vuln F1 | MAT F1 | **Mean F1** | Runtime (s) | GFLOPs | F1 term | Runtime term | FLOPs term | **Score** | Δ vs baseline | Score (max pad) | Score (hidden 2×) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **L4 width-pruned f512_h8 (FFN 2048→512, 8 heads), domtok** | 22.9M | — | — | 0.938 | 18.2 | 0.058M | 0.563 | 0.196 | 0.196 | **0.955** | +0.225 | 0.952 | 0.948 |
 | S3 CodeT5-small KD (L4, len512, domtok) | — | 0.944 | 0.933 | 0.939 | 25.8 | 0.12M | 0.563 | 0.195 | 0.192 | **0.950** | +0.220 | 0.917 | 0.937 |
 | S3 CodeT5-small labels-only (L4, len512, domtok) | — | 0.940 | 0.933 | 0.937 | 26.2 | 0.12M | 0.562 | 0.195 | 0.192 | 0.949 | +0.219 | 0.916 | 0.936 |
 | S4 CodeT5-small labels-only (L4, len256, domtok) | — | 0.918 | 0.930 | 0.924 | 20.8 | 0.10M | 0.554 | 0.196 | 0.193 | 0.943 | +0.213 | **0.934** | 0.932 |
@@ -35,6 +36,8 @@ Rows are sorted by score. All runtimes and scores are on the dynamic-padding pat
 \* Qwen was scored on a random 6,000-sample subset of the test split, so it is not directly comparable.
 
 **Current best submission candidate: CodeT5-small with a domain-trained tokenizer (score 0.943).** It beats the original CodeT5-small (0.925) on both F1 (+0.009) and efficiency: runtime drops from 72.4 s to 44.2 s and GFLOPs drop by 37%. It also has the highest F1 of the CodeT5-small runs. UniXcoder has the highest F1 of the other models (0.935), but its score is 0.857.
+
+**New best: width-pruned L4 `f512_h8` (score 0.955, +0.0045 over the S3 incumbent).** Pruning each block's FFN from 2048 to 512 neurons halves the compute and keeps F1 (dev +0.0024, public −0.0002). It is also the best under max padding (0.952) and at the hidden 2× size (0.948). One seed only. See [Width pruning](#width-pruning-timed-on-a-kaggle-t4-f9).
 
 **Knowledge-distillation (KD) students, re-timed on a T4:** the best run under dynamic padding is S3 KD (score 0.950, F1 0.939), which is above the candidate's 0.943. Under max padding it drops to 0.917, and S4 KD is the most balanced student (0.943 dynamic, 0.934 max). The kd7 comparison accepted no KD student over its labels-only control, so the candidate above is not replaced. See [Knowledge-distillation students](#knowledge-distillation-students-kd_bench_t4-re-timed-on-a-t4).
 
@@ -227,7 +230,7 @@ The incumbent (S3 labels-only, L4, seed 0) is scored by `f9_bench_compare`, not 
 4. **KD on the 2-layer student gives +0.0018 dev F1, not significant** (p = 0.16, CI includes 0). This matches the earlier S1–S4 result that KD is worth at most +0.002. It costs the 5-hour teacher pipeline, so it is not worth it.
 5. **No small student matches L4 on dev.** The best 2- or 3-block run on dev is L3 pretrained (0.9293), 0.003–0.005 below L4.
 
-### Expected score trade-off (estimate, pending `f9`)
+### Expected score trade-off for depth (estimate; the L2/L3 runs were never timed)
 
 GFLOPs and runtime for the seven runs had not been measured when this was written (`f9_bench_compare` was still running). Taking each removed block as about 25% of S3's compute (115,929 GFLOPs, 25.8 s on a T4), the efficiency terms move by about +0.0032 per block removed at the public size and about twice that at the hidden 2× size, while 0.01 of mean F1 costs 0.006. Using the dev F1 above:
 
@@ -246,6 +249,37 @@ These are rough: they assume exactly 25% per block and a runtime proportional to
 - One seed for every run except L4 (seeds 1 and 2; the incumbent seed 0 comes from f9). A choice among the smaller configurations is therefore not supported by seed variance yet. The f9 notebook warns about this when the chosen configuration has fewer than 3 seeds.
 - Dev is used both to tune thresholds and to select the configuration, so differences of a few thousandths on dev are optimistic.
 - Public F1 for the two L4 seeds (0.9363) is slightly below the 0.937–0.939 recorded for S3 above. That is within seed spread, but the cause was not checked.
+
+## Width pruning, timed on a Kaggle T4 (`f9`)
+
+Six students made by pruning the S3 incumbent (L4, seed 0) in width instead of depth. FFN neurons and attention heads are ranked by first-order Taylor importance; the top `f` FFN neurons (of 2048) and top `h` heads (of 8) are kept in every block, then 3 recovery epochs at half the learning rate. `skd` = recovery distilled from the unpruned S3. The incumbent was retrained with the same code as a reference. Training on a Colab T4; all seven timed in one `f9_bench_compare` run on a Kaggle T4 through the `PaddingRobust` wrapper (logits match the plain model to under 1.7e-5 in fp16). Seed 0 for all.
+
+"sorted" = rows sorted by length then binned (the wrapper's normal path); "max pad" = every row padded to 600 first, as a caller following the baseline would. Hidden 2× = runtime and GFLOPs doubled. P(not better) is the paired dev bootstrap against the incumbent.
+
+| Run | Params | Dev Vuln | Dev MAT | **Dev F1** | Public F1 | Runtime (s) | GFLOPs | **Score** | Score (max pad) | Score (hidden 2×) | P(not better) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **f512_h8** | 22.9M | 0.9413 | 0.9293 | **0.9353** | 0.9376 | 18.2 | 58,354 | **0.9550** | 0.9523 | 0.9475 | 0.13 |
+| f512_h6 | 21.9M | 0.9417 | 0.9242 | 0.9330 | 0.9366 | 15.7 | 48,639 | 0.9556 | 0.9527 | 0.9492 | 0.49 |
+| f512_h4 + self-KD | 20.8M | 0.9383 | 0.9179 | 0.9281 | 0.9336 | 13.2 | 38,923 | 0.9549 | 0.9519 | 0.9497 | 1.00 |
+| f512_h4 | 20.8M | 0.9371 | 0.9182 | 0.9276 | 0.9317 | 13.1 | 38,923 | 0.9538 | 0.9507 | 0.9486 | 1.00 |
+| f1024_h8 | 25.0M | 0.9417 | 0.9265 | 0.9341 | 0.9374 | 19.5 | 77,786 | 0.9533 | 0.9500 | 0.9442 | 0.32 |
+| f1024_h4 | 22.9M | 0.9380 | 0.9240 | 0.9310 | 0.9302 | 14.0 | 58,354 | 0.9514 | 0.9486 | 0.9447 | 0.76 |
+| *Incumbent S3 (L4, unpruned)* | 29.2M | 0.9448 | 0.9210 | 0.9329 | 0.9378 | 21.9 | 116,650 | 0.9505 | 0.9473 | 0.9384 | — |
+
+The incumbent reproduces the team's S3: dev 0.9329 vs the two-seed mean 0.9332, score 0.9505 vs 0.950.
+
+### What this says
+
+1. **Narrowing the FFN is nearly free; removing blocks is not.** f512_h8 halves the compute (58k vs 117k GFLOPs) and loses no F1. The depth sweep above removed about the same compute (L2) and lost 0.011–0.013 dev F1.
+2. **Heads cost F1, FFN width doesn't.** At FFN 512, going from 8 to 6 heads is −0.0023 dev F1 and to 4 heads −0.0077 (significant, P = 1.00). FFN 1024 → 512 at 8 heads changes nothing (+0.0012).
+3. **Self-KD during recovery: +0.0005 dev F1.** Not worth the extra teacher pass, same as every earlier KD result.
+4. **Every pruned model beats the incumbent's score**, by +0.001 to +0.005 at the public size and +0.006 to +0.011 at the hidden 2× size. The efficiency gains outweigh the F1 losses here, since 0.01 of F1 is worth 0.006 of score.
+
+### Recommendation
+
+**Submit f512_h8.** `f9` chose it by dev score, and it has the best dev F1 of all seven. On public, f512_h6 scores 0.0006 higher and the h4 models score higher at the hidden 2× size, but each of those gaps is smaller than the spread between seeds (0.0025 dev F1 for two L4 seeds), and picking on public would mean tuning on the test split. f512_h8 is the one that keeps F1 while still getting most of the efficiency gain.
+
+Before relying on the choice, train f512_h8 with seeds 1 and 2 (prune notebook with `SEED = 1`, then `2`) and re-run `f9`. The +0.0024 dev F1 over the incumbent is not significant (P = 0.13), so the case for f512_h8 rests on compute, which doesn't depend on the seed.
 
 ## Observations
 

@@ -68,6 +68,19 @@ def write(name, cells):
     print("wrote", os.path.relpath(path, os.path.dirname(HERE)))
 
 
+COLAB_CELL = '''
+import subprocess, sys
+try:                                   # Colab: outputs live on Drive so a disconnect loses nothing
+    from google.colab import drive
+    drive.mount("/content/drive")
+except ImportError:
+    print("not on Colab: no Drive mount")
+try:
+    import datasets
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "datasets"], check=True)
+'''
+
 ENV_CELL = '''
 import os, sys, time, json, gc, shutil
 START = globals().get("START") or os.getcwd()      # re-running this cell must not nest folders
@@ -89,7 +102,7 @@ print("reads  :", OLD_RUNS or "-", "(read only)")
 
 def train_notebook(run, over, why, prefix="f1_train_"):
     s = dict(LAYERS=4, INIT="pretrained", KD=False, SEED=0, EPOCHS=5, LR=1e-4, HEAD_LR=1e-3, EMB_LR=5e-4,
-             GPU="0", FFN=0, HEADS=0, SELF_KD=False)
+             FFN=0, HEADS=0, SELF_KD=False)
     s.update(over)
     settings = f'''
     # SETTINGS ({run})
@@ -108,9 +121,11 @@ def train_notebook(run, over, why, prefix="f1_train_"):
     MAX_LEN    = 512
     ALPHA, KD_T = (0.3, 0.1), 2.0   # KD only: weight of the hard loss per task, temperature
 
-    GPU        = "{s["GPU"]}"          # CUDA_VISIBLE_DEVICES; pick the less busy GPU from nvidia-smi
-    RUNS_ROOT  = "final_runs"   # outputs go to RUNS_ROOT/<run name>/ (relative to where Jupyter started)
-    OLD_RUNS   = "/scratch/user4/code_classification/kd_work/runs"   # earlier runs: READ ONLY
+    GPU        = "0"            # CUDA_VISIBLE_DEVICES (Colab has one GPU: keep "0")
+    RUNS_ROOT  = "/content/drive/MyDrive/nlbse27_runs/final"   # outputs: RUNS_ROOT/<run name>/
+    # earlier runs, READ ONLY: copy S3_RUN (tokenizer, encoder, head.pt) and kd3_soft_targets/ here
+    # from the server's kd_work/runs
+    OLD_RUNS   = "/content/drive/MyDrive/nlbse27_runs/kd_work_runs"
     S3_RUN     = "kd_student_S3_codet5s_L4_len512_domtok_labels_seed0"   # domain tokenizer (+ weights if INIT="s3")
     SOFT_TARGETS = "kd3_soft_targets/soft_targets.npz"                  # under OLD_RUNS; KD only
     HF_TOKEN   = ""   # "" = use $HF_TOKEN if set. Never commit it filled in.
@@ -124,25 +139,22 @@ def train_notebook(run, over, why, prefix="f1_train_"):
 
         {why}
 
-        One training run of the final sweep. Every `f1_train_*` notebook is independent, so run them
-        all at the same time (spread them over both GPUs with the `GPU` setting). When they have all
-        finished, run `f9_bench_compare` to time them and pick the configuration.
+        One training run of the final sweep. Every notebook is independent. On Colab, run them one
+        after another on a T4 runtime (or in separate runtimes at once). When they have all finished,
+        run `f9_bench_compare` to time them and pick the configuration.
 
         * **Reads** (never writes) the earlier runs in `OLD_RUNS`: the domain tokenizer of the S3
           student, its weights when `INIT = "s3"`, and the kd3 soft targets when `KD = True`.
         * **Writes** only to `RUNS_ROOT/<run name>/`: `model.pt`, `best.json`, `result.json`,
           dev/validation probabilities, `train.log` (`tail -f` it) and `export/` (encoder,
           head, tokenizer, `model_config.json`).
-        * **Resumes** from `last.pt` if the kernel dies: run all cells again. A finished run
-          (`result.json` present) is not retrained.
+        * **Resumes** from `last.pt` (on Drive) if the runtime disconnects: *Run all* again. A finished
+          run (`result.json` present) is not retrained.
         * No regex post-processing: the one model predicts both labels (on dev the regex OR added
           0.0000 MAT F1 to S3).
-
-        Headless, so a closed SSH session doesn't kill it (inside `tmux`):
-
-            jupyter nbconvert --to notebook --execute {prefix + run}.ipynb \\
-                --output {prefix + run}.out.ipynb --ExecutePreprocessor.timeout=-1
         '''),
+        md("## Colab"),
+        code(COLAB_CELL),
         md("## Settings"),
         code(settings),
         md("## Environment"),
@@ -160,6 +172,7 @@ def train_notebook(run, over, why, prefix="f1_train_"):
         sys.stdout = Tee(os.path.join(OUT, "train.log"))
         print(f"== {RUN} ==  ({time.strftime('%Y-%m-%d %H:%M')})")
         device, amp = setup(SEED)
+        assert device.type == "cuda" or SMOKE, "no GPU: Runtime > Change runtime type > T4 GPU"
 
         S3_DIR = os.path.join(OLD_RUNS, S3_RUN)
         tok_src = os.path.join(S3_DIR, "tokenizer")
@@ -310,24 +323,27 @@ def bench_notebook():
         (scaled from S3's measured T4 numbers). For final numbers, upload `t4_bundle.zip` to
         Colab/Kaggle (T4), unzip it to `RUNS_ROOT`, set `OLD_RUNS = ""`, and run this notebook again.
         '''),
+        md("## Colab"),
+        code(COLAB_CELL),
         md("## Settings"),
         code('''
-        RUNS_ROOT = "final_runs"   # where the f1 notebooks wrote (relative to where Jupyter started)
-        OLD_RUNS  = "/scratch/user4/code_classification/kd_work/runs"   # READ ONLY; "" on Colab/Kaggle
+        RUNS_ROOT = "/content/drive/MyDrive/nlbse27_runs/final"   # where the f1/f2 notebooks wrote
+        OLD_RUNS  = "/content/drive/MyDrive/nlbse27_runs/kd_work_runs"   # READ ONLY; holds the LEGACY folders
         LEGACY    = {               # earlier students to include: run folder under OLD_RUNS -> (config, seed)
             "kd_student_S3_codet5s_L4_len512_domtok_labels_seed0": ("L4_pretrained", 0),
             "kd_student_S3_codet5s_L4_len512_domtok_kd_seed0": ("L4_pretrained_kd", 0),
         }
         INCUMBENT = "L4_pretrained_s0"   # current best: S3 labels-only, seed 0
         # "<wrapper>:<mode>": wrapper = packed (PackedT5, no padding in the linear layers) or robust (PaddingRobust)
-        MODES     = ["packed:sorted600", "packed:max600", "robust:sorted600"]   # add ":dynamic64" for RESULTS.md timing
-        SELECT_MODE = "packed:sorted600"   # inference used for the decision
+        # on a T4, robust beat packed (L4: 21.4 s / 116.6k GF vs 26.7 s / 124.7k GF); each mode costs ~13 min per run
+        MODES     = ["robust:sorted600", "robust:max600"]   # add "packed:sorted600" or ":dynamic64" to compare
+        SELECT_MODE = "robust:sorted600"   # inference used for the decision
         REPS      = 10
         BENCH     = True     # False: F1 only (no timing)
-        TIME_PLAIN = True    # also time the incumbent WITHOUT the wrapper, every input padded to 512 (batches of 64)
+        TIME_PLAIN = False   # True: also time the incumbent WITHOUT the wrapper, every input padded to 512 (slow)
         T4_REF    = {"runtime_s": 25.8, "gflops": 115929.1}   # S3 KD on a Colab T4, dynamic64 (RESULTS.md)
         N_BOOT    = 1000
-        MAKE_BUNDLE = True
+        MAKE_BUNDLE = False   # True only when this runs off a T4 and must be re-timed on one
         INCLUDE_SMOKE = False    # True: also pick up runs in RUNS_ROOT + "_smoke"
 
         GPU       = "0"
@@ -388,8 +404,20 @@ def bench_notebook():
             return _tok_cache[key]
 
         reps = 2 if SMOKE else REPS
+        CACHE = os.path.join(RUNS_ROOT, "_f9_cache")   # one file per finished run, so a restart resumes
+        os.makedirs(CACHE, exist_ok=True)
         rows_out, probs = [], {}
         for path in RUNS:
+            ex = os.path.join(path, "export")
+            name = json.load(open(os.path.join(ex, "model_config.json")))["name"]
+            key = dict(modes=MODES if BENCH else [], reps=reps, plain=bool(TIME_PLAIN and name == INCUMBENT),
+                       smoke=SMOKE, mtime=os.path.getmtime(os.path.join(ex, "head.pt")))
+            cf = os.path.join(CACHE, name)
+            if os.path.exists(cf + ".json") and json.load(open(cf + ".json"))["key"] == key:
+                c = json.load(open(cf + ".json"))
+                rows_out.append(c["row"]); probs[name] = (np.load(cf + ".npy"), c["thr"])
+                print(f"{name:24s} cached: dev {c['row']['dev_f1']:.4f} val {c['row']['val_f1']:.4f}")
+                continue
             clf, tok, cfg = load_run(path, device)
             name, ml = cfg["name"], cfg["max_len"]
             S_dev, S_te = tokenised(tok, path, ml)
@@ -419,6 +447,7 @@ def bench_notebook():
             row.update(val_vuln=r_te["Vulnerability"]["f1"], val_mat=r_te["MAT"]["f1"], val_f1=r_te["Average"]["f1"])
             probs[name] = (Pdev, thr)
             rows_out.append(row)
+            np.save(cf + ".npy", Pdev); save_json(dict(key=key, row=row, thr=thr), cf + ".json")
             print(f"{name:24s} dev {row['dev_f1']:.4f} val {row['val_f1']:.4f} eq {eq:.1e} " + " ".join(
                 f"| {m} {row.get(m + '_runtime', float('nan')):.1f}s {row.get(m + '_gflops', float('nan')):,.0f} GF"
                 for m in (MODES if BENCH else [])), flush=True)
@@ -514,8 +543,148 @@ def bench_notebook():
     write("f9_bench_compare.ipynb", cells)
 
 
+def scripts_from_notebooks():
+    """Code cells of every generated notebook, as plain Python: the Colab cell dropped, the embedded
+    library replaced by an import. Element 0 is the settings cell."""
+    out = {}
+    for f in sorted(os.listdir(OUT)):
+        if not f.endswith(".ipynb") or f.startswith("colab_all"):
+            continue
+        cells = ["".join(c["source"]) for c in json.load(open(os.path.join(OUT, f)))["cells"] if c["cell_type"] == "code"]
+        cells = ["from flib import *" if "def load_data(" in c else c for c in cells if "drive.mount" not in c]
+        out[f[:-len(".ipynb")]] = cells
+    return out
+
+
+def colab_all_notebook():
+    prune = [r for r, _, _ in PRUNE_RUNS]
+    cells = [
+        md(f'''
+        # colab_all · the whole final sweep in one notebook
+
+        **Kaggle:** *File → Import notebook*, then in the right panel set *Accelerator* to **GPU T4 x2** and
+        turn **Internet on**. To keep earlier progress, attach it with *Add Input* (a dataset holding a
+        `nlbse27_runs/` folder): it is copied in and every finished stage is skipped. Click **Save Version → Save & Run All (Commit)**: it runs in the background
+        (the browser can be closed) for up to 12 h; the whole sweep takes about 6 h. Results are in the
+        version's *Output* tab under `nlbse27_runs/final/`.
+
+        **Colab:** choose a **T4 GPU** runtime and use *Run all*; outputs go to Google Drive.
+
+        Nothing else is needed: the data and CodeT5-small come from the Hugging Face Hub, and everything
+        else is built here.
+
+        1. **Domain tokenizer** (byte-level BPE, 32k vocab, trained on the train portion; CPU, a few minutes).
+        2. **S3 base model** `L4_pretrained_s0`: 4 CodeT5-small blocks + FVT embeddings, labels only,
+           5 epochs. This is the incumbent and the starting point of every prune run (~1–1.5 h).
+        3. **Prune runs** (`RUNS`): Taylor-importance width pruning of S3 + 3 recovery epochs (~40 min each).
+        4. **f9**: re-scores, times (official way, on the T4) and compares every run, and picks one.
+           Its decision is `{{ROOT}}/final/f9_decision.json`; the table is `f9_runs.csv`.
+
+        **Disconnects (Colab).** Everything is written to Google Drive (`ROOT`). After a disconnect or a
+        session limit, reconnect and *Run all* again: finished stages are skipped and training resumes
+        from `last.pt`.
+
+        Logs: `{{ROOT}}/final/_logs/<run>.log` and `{{ROOT}}/final/<run>/train.log`.
+        Generated by `final/make_notebooks.py`; edit it there.
+        '''),
+        code(COLAB_CELL + 'subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv"])'),
+        md("## Settings"),
+        code(f'''
+        import os   # everything is written under ROOT: Kaggle's output folder, or Google Drive on Colab
+        ROOT     = "/kaggle/working/nlbse27_runs" if os.path.isdir("/kaggle/working") else "/content/drive/MyDrive/nlbse27_runs"
+        RUNS     = {prune!r}
+        EXTRA    = []    # optional depth runs before pruning, e.g. ["L3_pretrained_s0", "L2_pretrained_s0", "L2_s3_s0"]
+        HF_TOKEN = ""    # optional; everything used is public
+        SMOKE    = False # True: the whole chain on 3,000 rows in a few minutes, into *_smoke folders
+        '''),
+        md("## Code\nThe run scripts are the `f1`/`f2`/`f9` notebooks' code, embedded."),
+        code(f"FLIB = {LIB!r}\n\nSCRIPTS = {scripts_from_notebooks()!r}\n"),
+        code('''
+        import os, sys, subprocess, time, gc
+        WORK = "/content/final_work" if os.path.isdir("/content") else os.path.abspath("final_work")
+        os.makedirs(WORK, exist_ok=True)
+        open(os.path.join(WORK, "flib.py"), "w").write(FLIB)
+        import glob, shutil   # Kaggle: earlier progress attached as an input dataset -> copied into ROOT once
+        for src in sorted(glob.glob("/kaggle/input/**/nlbse27_runs", recursive=True))[:1]:
+            if not os.path.exists(f"{ROOT}/final"):
+                shutil.copytree(src, ROOT, dirs_exist_ok=True)
+                print("restored earlier progress from", src)
+        SUFFIX = "_smoke" if SMOKE else ""
+        FINAL = f"{ROOT}/final"                  # the run scripts append SUFFIX themselves
+        BASE = f"{ROOT}/base{SUFFIX}"
+        LOGS = f"{FINAL}{SUFFIX}/_logs"
+        os.makedirs(LOGS, exist_ok=True)
+
+        def run(script, name, **over):
+            """Runs one embedded notebook as a Python subprocess (frees GPU memory between runs)."""
+            if name != "f9" and os.path.exists(f"{FINAL}{SUFFIX}/{name}/result.json"):
+                print(f"{name}: finished earlier, skipped"); return True
+            over.update(SMOKE=SMOKE, HF_TOKEN=HF_TOKEN, RUNS_ROOT=FINAL, GPU="0")
+            cells = SCRIPTS[script]
+            src = "\\n\\n".join([cells[0], "\\n".join(f"{k} = {v!r}" for k, v in over.items())] + cells[1:])
+            path = os.path.join(WORK, f"{name}.py")
+            open(path, "w").write(src)
+            print(f"\\n===== {name}  ({time.strftime('%Y-%m-%d %H:%M')}) =====", flush=True)
+            with open(f"{LOGS}/{name}.log", "a") as lf:
+                p = subprocess.Popen([sys.executable, "-u", path], cwd=WORK, text=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                for line in p.stdout:
+                    print(line, end=""); lf.write(line)
+            if p.wait():
+                print(f"!! {name} failed (exit {p.returncode}); full log: {LOGS}/{name}.log", flush=True)
+            return p.returncode == 0
+        '''),
+        md("## 1 · Domain tokenizer"),
+        code('''
+        TOK = f"{BASE}/domtok/tokenizer"
+        if os.path.exists(f"{TOK}/tokenizer.json"):
+            print("tokenizer exists:", TOK)
+        else:
+            sys.path.insert(0, WORK)
+            from flib import load_data, rows
+            from tokenizers import Tokenizer, models, pre_tokenizers, decoders, processors, trainers
+            from transformers import PreTrainedTokenizerFast
+            t = time.time()
+            d = load_data("", sample=3000 if SMOKE else 0)       # same split as every run
+            Xtr = rows(d, d["idx_tr"])                           # train portion only
+            SPECIALS = ["<pad>", "<s>", "</s>", "<unk>", "<mask>"]
+            tk = Tokenizer(models.BPE(unk_token="<unk>"))
+            tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+            tk.train_from_iterator(Xtr, trainers.BpeTrainer(
+                vocab_size=32000, min_frequency=2, special_tokens=SPECIALS,
+                initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False), length=len(Xtr))
+            assert [tk.token_to_id(s) for s in SPECIALS] == [0, 1, 2, 3, 4]
+            tk.decoder = decoders.ByteLevel()
+            tk.post_processor = processors.TemplateProcessing(single="<s> $A </s>", special_tokens=[("<s>", 1), ("</s>", 2)])
+            PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="<pad>", eos_token="</s>", bos_token="<s>",
+                                    unk_token="<unk>", mask_token="<mask>", model_max_length=512).save_pretrained(TOK)
+            print(f"tokenizer: vocab {tk.get_vocab_size()} in {time.time() - t:.0f}s -> {TOK}")
+            del d, Xtr; gc.collect()
+        '''),
+        md("## 2 · S3 base model (incumbent)"),
+        code('''
+        assert run("f1_train_L4_pretrained_s1", "L4_pretrained_s0", SEED=0, OLD_RUNS=BASE, S3_RUN="domtok"), \\
+            "the S3 base model failed, and every prune run starts from it: see the log above"
+        S3 = f"{FINAL}{SUFFIX}/L4_pretrained_s0"
+        '''),
+        md("## 3 · Extra depth runs and prune runs\nA failed run is reported and skipped; the rest carry on."),
+        code('''
+        failed = [n for n in EXTRA if not run(f"f1_train_{n}", n, OLD_RUNS=S3, S3_RUN="export")]
+        failed += [n for n in RUNS if not run(f"f2_prune_{n}", n, OLD_RUNS=S3, S3_RUN="export")]
+        print("failed:", failed or "none")
+        '''),
+        md("## 4 · f9: time, compare, decide"),
+        code('''
+        run("f9_bench_compare", "f9", OLD_RUNS="", LEGACY={}, INCUMBENT="L4_pretrained_s0", MAKE_BUNDLE=False)
+        print("decision:", f"{FINAL}{SUFFIX}/f9_decision.json")
+        '''),
+    ]
+    write("colab_all.ipynb", cells)
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     for i, (run, over, why) in enumerate(RUNS + PRUNE_RUNS):
-        train_notebook(run, {"GPU": str(i % 2), **over}, why, prefix="f2_prune_" if over.get("INIT") == "prune" else "f1_train_")
+        train_notebook(run, over, why, prefix="f2_prune_" if over.get("INIT") == "prune" else "f1_train_")
     bench_notebook()
+    colab_all_notebook()
