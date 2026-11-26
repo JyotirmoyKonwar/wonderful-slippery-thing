@@ -1,0 +1,27 @@
+{
+  "model": "L4_prune_f512_h8_s0",
+  "description": "CodeT5-small, 4 encoder blocks, FFN pruned 2048->512 (Taylor importance), 8 heads, 32k domain tokenizer, masked mean pooling + MLP, 2 logits [vulnerability, SATD]",
+  "params_m": 22.9,
+  "thresholds": [0.8, 0.8],
+  "dev_mean_f1": 0.9337,
+  "public_test": {
+    "split": "NLBSE/nlbse27-code-comment-classification:test (30,655 functions)",
+    "hardware": "Google Colab Tesla T4, fp16 autocast",
+    "inference": "PackedT5, batches of 600, profiler + 10 repetitions inside the timed region",
+    "f1_vulnerability": 0.943,
+    "f1_satd": 0.935,
+    "mean_f1": 0.9390,
+    "runtime_s": 23.9,
+    "profiler_gflops": 66920,
+    "score": 0.9541,
+    "score_max_padding": 0.9528,
+    "score_hidden_2x_estimate": 0.9449
+  },
+  "analytic_gflops_validation": 66743,
+  "train_minutes_t4": {"stage1_s3": 35, "stage2_prune_recover": 22.5},
+  "baselines": {
+    "codebert_official": {"mean_f1": 0.910, "runtime_s": 192.1, "gflops": 2666510, "score": 0.7299},
+    "s3_unpruned_L4_pretrained_s0": {"mean_f1": 0.9369, "runtime_s": 26.9, "gflops": 124667, "score": 0.9484},
+    "L2_s3_s0_22M_depth_pruned": {"mean_f1": 0.9249, "runtime_s": 14.2, "gflops": 62343, "score": 0.9479}
+  }
+}

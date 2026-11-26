@@ -1,0 +1,9 @@
+torch>=2.1
+transformers>=4.40
+tokenizers>=0.15
+datasets>=2.18
+huggingface_hub>=0.20
+scikit-learn>=1.3
+numpy>=1.24
+pandas>=2.0
+tqdm

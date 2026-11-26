@@ -1,5 +1,6 @@
-# OS
+# OS / editors
 .DS_Store
+.ipynb_checkpoints/
 
 # Environments
 .venv/
@@ -8,26 +9,24 @@
 # Python
 __pycache__/
 *.py[cod]
-.ipynb_checkpoints/
 
-# Data and run outputs
+# Data and run outputs (scripts/train.py writes to runs/)
 data/
 runs/
+runs_smoke/
 
-# Model artifacts / checkpoints
+# Model weights: the final model is distributed separately (see artifacts/final_model/README.md)
 *.pt
 *.pth
 *.bin
 *.ckpt
 *.safetensors
-*.joblib
 *.npy
-*.npz
 *.zip
+artifacts/final_model/*
+!artifacts/final_model/README.md
 
-# Trained model directories (large)
-codet5_small_domaintok32k/
+# Local leftovers from the research branches
+final/
 students_for_bench/
-
-
-final_runs/
+codet5_small_domaintok32k/
