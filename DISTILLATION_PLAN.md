@@ -1,5 +1,9 @@
 # Teacher-ensemble distillation plan
 
+> **Status (2026-11-24): carried out.** Results are in `RESULTS.md` (kd7: KD gave at most +0.002 F1 and
+> no student was accepted; the ensemble passed the §3 gate by +0.0031 vs 0.003). The submission work
+> continued labels-only in `final/`. This file is the original plan, kept for the paper.
+
 Goal: get a student that costs **less than CodeT5-small** (72 s, 0.28M GFLOPs) at inference and keeps F1 at ≥ 0.930. The current best score is 0.925. The score rewards compute far more than F1 (0.01 F1 = 30 s = 90k GFLOPs, and the hidden test is 2× the public one). So the point of distillation is **not** to raise F1. It is to let a much smaller student keep the F1 that only bigger models reach today.
 
 Only the student runs at submission. The teachers run during training only, so their size doesn't count against the score.
@@ -42,7 +46,7 @@ The existing UniXcoder and CodeT5-small checkpoints were trained on almost all o
 |---|---|---|
 | S1. **Wide linear + hand features** (`distill/lexical.py`) trained on ensemble soft targets | ≈ 0 GPU FLOPs, a few seconds | Ceiling is probably vuln ≈ 0.85, but even F1 0.90 at near-zero compute scores ≈ 0.94. Worth trying because it's cheap. ⚠ **Needs organiser approval:** `hand_features()` is our own code, not WeakSATD's, but many of its counts check for the same CWE patterns (dangerous calls, `sizeof` on a pointer, unchecked allocations, double free, `switch` without `default`, `%n`). Also run S1 without them (TF-IDF + MAT tag only) so there's a fallback if they are ruled out |
 | S2. **Hybrid wide-and-deep** (`hybrid/`): CodeBERTa-small 6L + TF-IDF, with `--layers 4` | ~0.4–0.6× | The deep branch only needs to learn vuln; MAT comes from the wide branch + regex |
-| S3. **CodeT5-small encoder truncated to 4 of 6 layers + domain tokenizer** (`notebooks/CodeT5_small_domain_tokenizer_train.ipynb`) | ~0.6× (−33% layers, −11% tokens) | Most likely to hold F1 ≈ 0.93. Initialise from the fine-tuned CodeT5-small teacher's bottom 4 layers |
+| S3. **CodeT5-small encoder truncated to 4 of 6 layers + domain tokenizer** (`notebooks/CodeT5_small_domain_tokenizer_train.ipynb`) | ~0.6× (−33% layers, −11% tokens); **measured 0.42×** (115,929 vs 277,999 GFLOPs) | Most likely to hold F1 ≈ 0.93. Initialise from the fine-tuned CodeT5-small teacher's bottom 4 layers |
 | S4. Same as S3 with `max_len 256` | ~0.45× | Only if the S3 error analysis shows long inputs aren't driving errors |
 
 For every student, the MAT output is post-processed as `max(student_MAT, regex_flag)` when the regex fires (precision 1.000).

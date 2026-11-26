@@ -1,3 +1,8 @@
+> **Status (2026-11-24): early, general plan; not carried out as written.** The task-aware CodeBERT teacher
+> (§4–5) was never trained. The project went from fine-tuning small code encoders to a teacher-ensemble
+> distillation (`DISTILLATION_PLAN.md`) and then to a compact CodeT5-small student (`final/`). See
+> `RESULTS.md` for what was actually run.
+
 **I would treat this as a constrained applied-science project—not an architecture competition.** The objective would be:
 
 > Build one reproducible model that improves both task quality and the accuracy–compute trade-off, with evidence that the gains survive unseen data.

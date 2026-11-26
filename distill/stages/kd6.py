@@ -94,14 +94,23 @@ for variant in VARIANTS:
                        micro_bs=MICRO_BS, lr=LR, head_lr=HEAD_LR, emb_lr=EMB_LR if DOMAIN_TOK else None,
                        evals_per_epoch=EVALS_PER_EPOCH, seed=SEED, Ztr=Ztr if variant == "kd" else None,
                        alpha=ALPHA, T=KD_T, max_steps=MAX_STEPS)
-    Pdev = K.regex_or(K.sigmoid(K.predict_logits(model, S_dev, tok.pad_token_id, device, amp)), Xdev)
+    Pdev_model = K.sigmoid(K.predict_logits(model, S_dev, tok.pad_token_id, device, amp))
+    Pdev = K.regex_or(Pdev_model, Xdev)
     thr = K.best_thresholds(Ydev, Pdev)
+    thr_model = K.best_thresholds(Ydev, Pdev_model)   # the model alone, no regex rule (see no_regex below)
     timing, Pte = {}, None
     for padding in ["dynamic", "max"]:
         P, rt, gf = K.benchmark_classifier(model, tok, d["Xte"], MAX_LEN, device, amp, padding, BENCH_BS, REPS)
         timing[padding] = {"runtime_s": rt, "gflops": gf}
         Pte = P if Pte is None else Pte
         print(f"{padding:7s} padding: runtime {rt:.1f}s, {gf:,.0f} GFLOPs")
+    # The regex OR reads the FULL text, so with MAX_LEN 256 it rescues MAT tags the model never saw
+    # (S4: dev mean F1 0.891 without it). Record both, so the numbers are comparable with final/,
+    # which has no regex.
+    no_regex = {"dev": K.scores(Ydev, Pdev_model, thr_model), "test": K.scores(d["Yte"], Pte, thr_model),
+                "thresholds": thr_model}
+    print(f"without the regex rule: dev mean F1 {no_regex['dev']['Average']['f1']:.4f} | "
+          f"test mean F1 {no_regex['test']['Average']['f1']:.4f}")
     Pte = K.regex_or(Pte, d["Xte"])            # string check, outside the timed region like tokenisation
     res_te = K.scores(d["Yte"], Pte, thr)
     display(K.score_table(res_te))
@@ -114,5 +123,6 @@ for variant in VARIANTS:
                           config=dict(model_id=MODEL_ID, init_ckpt=INIT_CKPT, layers=LAYERS, domain_tok=DOMAIN_TOK,
                                       max_len=MAX_LEN, alpha=ALPHA, T=KD_T, soft_targets=st_path, epochs=EPOCHS,
                                       normalize_whitespace=DOMAIN_TOK, regex_or=True, bench_bs=BENCH_BS),
-                          dev_probs=Pdev, dev_labels=Ydev, thresholds=thr, test_scores=res_te, timing=timing)
+                          dev_probs=Pdev, dev_labels=Ydev, thresholds=thr, test_scores=res_te, timing=timing,
+                          extra={"no_regex": no_regex})
     del model; gc.collect(); torch.cuda.empty_cache() if device.type == "cuda" else None

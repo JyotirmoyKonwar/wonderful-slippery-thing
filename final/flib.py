@@ -8,11 +8,14 @@ Contents
   env       set_seed(), setup(), Tee (stdout -> log file), save_json(), hardware(), guard_path()
   data      load_data(): official train/test (whitespace-normalised) + the 10% stratified dev
             split used by every earlier run (random_state=0)
-  tokenizer load_tok(), codet5_bpe(), fvt_embeddings()
+  tokenizer load_tok() (adds the whitespace normaliser to the tokenizer itself: attach_ws_normalizer,
+            check_tokenizer_normalizes), codet5_bpe(), fvt_embeddings()
   model     build_encoder(), truncate_layers(), make_classifier() (state-dict compatible with the
             earlier S3/S4 students), PaddingRobust (sorts, trims padding and buckets INSIDE forward,
             so the cost does not depend on how the caller pads or batches)
   train     kd_loss(), train_classifier() (resumable, dev-selected), predict_logits()
+  checks    check_equivalence() (fp32, or fp16/bf16 autocast), analytic_gflops() (hand count incl.
+            attention, next to the profiler number)
   metrics   best_thresholds(), scores(), composite(), paired_bootstrap()
   timing    benchmark(): official-style loop (profiler + reps inside the timed region)
   io        export_run(), load_run(): exported model folders (new and legacy kd6 layout)
@@ -147,11 +150,76 @@ def rows(d, idx):
 
 
 # ============================================================================ tokenizer
+def _py_ws_class():
+    """Oniguruma character class with exactly the characters Python's re `\\s` matches in str
+    patterns (Unicode whitespace plus \\x1c-\\x1f), so the tokenizer's normaliser and normalize_ws()
+    agree character for character."""
+    chars = [c for c in range(0x110000) if _WS.fullmatch(chr(c))]
+    return "[" + "".join(f"\\x{{{c:x}}}" for c in chars) + "]+"
+
+
+def attach_ws_normalizer(tok):
+    """Puts normalize_ws() INSIDE the tokenizer (tokenizer.json), so the exported tokenizer gives
+    the same ids on raw clang-formatted text as on pre-normalised text. Without it, a harness that
+    feeds the raw `Function` column (the official notebook does) would hand the domain tokenizer
+    whitespace it never saw in training. Idempotent; returns tok."""
+    from tokenizers import Regex, normalizers
+    bt = tok.backend_tokenizer
+    probe = " \t a \n\n b\x1c "
+    if bt.normalizer is not None and bt.normalizer.normalize_str(probe) == normalize_ws(probe):
+        return tok
+    ours = [normalizers.Replace(Regex(_py_ws_class()), " "), normalizers.Strip()]
+    bt.normalizer = normalizers.Sequence(ours + ([bt.normalizer] if bt.normalizer is not None else []))
+    return tok
+
+
+def check_tokenizer_normalizes(tok, texts, n=2000, seed=0):
+    """Number of rows (of a sample) whose ids differ between raw and normalize_ws() text: must be 0."""
+    rng = np.random.default_rng(seed)
+    ids = rng.choice(len(texts), min(n, len(texts)), replace=False)
+    raw = [texts[i] for i in ids]
+    a = tok(raw, truncation=False)["input_ids"]
+    b = tok([normalize_ws(x) for x in raw], truncation=False)["input_ids"]
+    return sum(x != y for x, y in zip(a, b))
+
+
 def load_tok(path):
     from transformers import PreTrainedTokenizerFast
     tok = PreTrainedTokenizerFast.from_pretrained(path)
     assert tok.pad_token_id == 0, tok.pad_token_id
-    return tok
+    return attach_ws_normalizer(tok)
+
+
+def train_domain_tokenizer(texts, out_dir, vocab_size=32000, min_freq=2, max_len=512):
+    """Byte-level BPE trained on `texts` (the normalised TRAIN portion, never dev/test), CodeT5's
+    special-token ids kept (<pad>=0 <s>=1 </s>=2 <unk>=3 <mask>=4). Same recipe as kd6 (kdlib), so
+    it rebuilds the S3 tokenizer, plus the whitespace normaliser. Saved atomically to out_dir."""
+    import shutil, tempfile
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
+    from transformers import PreTrainedTokenizerFast
+    specials = ["<pad>", "<s>", "</s>", "<unk>", "<mask>"]
+    tk = Tokenizer(models.BPE(unk_token="<unk>"))
+    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tr = trainers.BpeTrainer(vocab_size=vocab_size, min_frequency=min_freq, special_tokens=specials,
+                             initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False)
+    tk.train_from_iterator(texts, tr, length=len(texts))
+    assert [tk.token_to_id(s) for s in specials] == [0, 1, 2, 3, 4]
+    tk.decoder = decoders.ByteLevel()
+    tk.post_processor = processors.TemplateProcessing(
+        single="<s> $A </s>", special_tokens=[("<s>", tk.token_to_id("<s>")), ("</s>", tk.token_to_id("</s>"))])
+    tok = PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="<pad>", eos_token="</s>", bos_token="<s>",
+                                  unk_token="<unk>", mask_token="<mask>", model_max_length=max_len)
+    attach_ws_normalizer(tok)
+    parent = os.path.dirname(os.path.abspath(out_dir))
+    os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=parent, prefix=".tok_tmp_")
+    tok.save_pretrained(tmp)
+    if os.path.exists(os.path.join(out_dir, "tokenizer.json")):   # another run got there first
+        shutil.rmtree(tmp, ignore_errors=True)
+    else:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        os.replace(tmp, out_dir)
+    return load_tok(out_dir)
 
 
 def codet5_bpe(model_id=BASE_ID):
@@ -409,6 +477,101 @@ class PackedT5(nn.Module):
         return out
 
 
+class FastT5(PackedT5):
+    """PackedT5 with fewer kernel launches per forward (same math, same logits up to fp rounding):
+    * RMSNorm as ONE fused kernel (F.rms_norm, torch >= 2.4) instead of ~7 elementwise ops on the
+      fp32 [tokens, d] residual stream, 2x per block + final;
+    * the relative-position bias + key mask per bin is cast to the compute dtype ONCE per call and
+      reused by every block (PackedT5 re-casts it in every block);
+    * bin_width is a parameter (default 64): fewer, slightly more padded attention calls.
+    On a T4 the measured runtime (profiler inside the timed region) is dominated by per-op overhead,
+    so fewer ops = less runtime; f9 times it next to PackedT5 and keeps the faster one."""
+
+    def __init__(self, clf, max_len=512, chunk_tokens=32768, max_rows=1024, bin_width=64):
+        super().__init__(clf, max_len, chunk_tokens, max_rows, bin_width)
+        self._fused_rms = hasattr(F, "rms_norm")
+
+    def _rms(self, ln, x):
+        if self._fused_rms:
+            return F.rms_norm(x.float(), (x.shape[-1],), ln.weight.float(), ln.variance_epsilon)
+        return PackedT5._rms(ln, x)
+
+    def forward(self, input_ids, attention_mask):
+        dev = input_ids.device
+        B, T = input_ids.shape
+        am = attention_mask
+        lengths = am.sum(1)
+        pos = torch.arange(T, device=dev)
+        if not bool((am.bool() == (pos.unsqueeze(0) < lengths.unsqueeze(1))).all()):
+            perm = torch.argsort((am == 0).to(torch.int8), dim=1, stable=True)
+            input_ids, am = input_ids.gather(1, perm), am.gather(1, perm)
+        M = self.max_len
+        L = lengths.clamp(min=1).cpu()
+        order = torch.argsort(L, descending=True, stable=True)
+        Ls = L[order]
+        Lc = Ls.clamp(max=M)
+        Lb = Lc.tolist()
+        chunks, s = [], 0
+        while s < B:
+            mm = Lb[s]
+            n = max(1, min(self.max_rows, self.chunk_tokens // mm, B - s))
+            if self.bin_width:
+                b, k = (mm - 1) // self.bin_width, 1
+                while k < n and (Lb[s + k] - 1) // self.bin_width == b:
+                    k += 1
+                n = k
+            chunks.append((s, n, mm))
+            s += n
+        ids_s = input_ids.index_select(0, order.to(dev))[:, :min(T, M)].clone()
+        long = Ls > M
+        if bool(long.any()):
+            ii_full = input_ids.index_select(0, order.to(dev))
+            last = ii_full.gather(1, (Ls.to(dev) - 1).clamp(min=0).unsqueeze(1)).squeeze(1)
+            lm = long.to(dev)
+            ids_s[lm, M - 1] = last[lm]
+        Lc_d = Lc.to(dev)
+        valid = torch.arange(ids_s.shape[1], device=dev).unsqueeze(0) < Lc_d.unsqueeze(1)
+        x = self.emb(ids_s[valid]).float()
+        N = x.shape[0]
+        offs = torch.cumsum(torch.cat([Lc.new_zeros(1), Lc]), 0).tolist()
+        # compute dtype of the attention inputs (fp16 under T4 autocast): cast each bias once here
+        cdt = torch.get_autocast_dtype(dev.type) if torch.is_autocast_enabled(dev.type) else x.dtype
+        plan = []
+        for s, n, m in chunks:
+            v = valid[s:s + n, :m]
+            g = torch.full((n, m), N, dtype=torch.long, device=dev)
+            g[v] = torch.arange(offs[s], offs[s + n], device=dev)
+            neg = torch.finfo(torch.float32).min
+            mask = torch.zeros((n, 1, 1, m), device=dev).masked_fill(~v[:, None, None, :], neg)
+            bias = (self._pos_bias(m, dev) + mask).to(cdt).expand(n, self.H, m, m)
+            plan.append((g.view(-1), v.reshape(-1).nonzero().squeeze(1), offs[s], offs[s + n], n, m, bias))
+        H, dk = self.H, self.dk
+        for blk in self.blocks:
+            h = self._rms(blk["ln1"], x)
+            qkv = F.linear(h, blk["wqkv"])
+            qkv = torch.cat([qkv, qkv.new_zeros(1, qkv.shape[1])], 0)
+            att = qkv.new_empty((N, H * dk))
+            for g, v, t0, t1, n, m, bias in plan:
+                q, k, vv = qkv.index_select(0, g).view(n, m, 3, H, dk).permute(2, 0, 3, 1, 4)
+                o = F.scaled_dot_product_attention(q, k, vv, attn_mask=bias if bias.dtype == q.dtype else bias.to(q.dtype),
+                                                   scale=1.0)
+                att[t0:t1] = o.transpose(1, 2).reshape(n * m, H * dk).index_select(0, v)
+            x = x + F.linear(att, blk["wo"])
+            h = self._rms(blk["ln2"], x)
+            x = x + F.linear(F.relu(F.linear(h, blk["wi"])), blk["wo2"])
+        x = self._rms(self.ln_f, x)
+        row = torch.repeat_interleave(torch.arange(B, device=dev), Lc_d)
+        pooled = x.new_zeros((B, x.shape[1])).index_add_(0, row, x.float()) / Lc_d.unsqueeze(1).to(x.dtype)
+        z = self.clf.head(pooled)
+        out = torch.empty_like(z)
+        out[order.to(dev)] = z
+        return out
+
+
+def make_wrapper(kind, clf, max_len=512):
+    return {"packed": PackedT5, "fast": FastT5, "robust": PaddingRobust}[kind](clf, max_len).eval()
+
+
 # ============================================================================ structured pruning
 def taylor_importance(clf, seqs, Y, pad_id, device, n_batches=200, bs=32, seed=0, Z=None, alpha=(1.0, 1.0), T=2.0):
     """First-order Taylor importance of structured groups, from the task loss on random train rows:
@@ -498,20 +661,47 @@ def prune_encoder(enc, imp, d_ff=None, n_heads=None):
     return kept
 
 
-def check_equivalence(clf, robust, seqs, pad_id, device, n=64, max_len=512, seed=0):
-    """Max |logit difference| between the plain classifier on max_len-padded input and the
-    PaddingRobust wrapper on the same input (shuffled order), in fp32 without autocast.
+def check_equivalence(clf, robust, seqs, pad_id, device, n=64, max_len=512, seed=0, dtype=None):
+    """Max |logit difference| between the plain classifier on max_len-padded input and a wrapper
+    (PaddingRobust / PackedT5) on the same input. dtype=None: fp32, no autocast (exactness check).
+    dtype=torch.float16 / bfloat16: both run under that autocast, as at submission time (a T4 runs
+    fp16), so this catches half-precision problems (e.g. the -inf key mask) that fp32 hides.
+    Returns nan for a half dtype on CPU.
     n stays small: the plain model's fp32 attention on n x 512 tokens needs ~n x 8 MB per copy."""
+    if dtype is not None and device.type != "cuda":
+        return float("nan")
     rng = np.random.default_rng(seed)
     ids = rng.choice(len(seqs), min(n, len(seqs)), replace=False)
     ii, am = collate(seqs, ids, pad_id, device, pad_to=max_len)
     was = clf.training
     clf.eval()
-    with torch.no_grad():
+    import contextlib
+    ac = contextlib.nullcontext() if dtype is None else torch.autocast(device_type=device.type, dtype=dtype)
+    with torch.no_grad(), ac:
         a = clf(ii, am).float()
         b = robust(ii, am).float()
     clf.train(was)
     return float((a - b).abs().max())
+
+
+HALF_TOL = 0.05   # max |dlogit| accepted between plain and wrapped model under fp16/bf16 autocast
+
+
+# ============================================================================ analytic FLOPs
+def analytic_gflops(clf, seqs, max_len=512):
+    """FLOPs of one pass over `seqs` counted by hand, on real tokens only (lengths after the
+    tokenizer-style cut): every linear layer (q/k/v/o, FFN, head) AND attention (QK^T and AV),
+    multiply-add = 2 FLOPs. The official torch-profiler number misses some of this: sparse matmuls
+    and (depending on the kernel) scaled_dot_product_attention count 0. Report both in the paper;
+    the score uses the profiler number because that is what the organisers measure."""
+    cfg = clf.encoder.config
+    d, inner, d_ff, n_l = cfg.d_model, cfg.num_heads * cfg.d_kv, cfg.d_ff, len(clf.encoder.encoder.block)
+    L = np.minimum(np.array([len(s) for s in seqs], np.float64), max_len)
+    tok = L.sum()
+    linear = n_l * tok * 2 * (4 * d * inner + 2 * d * d_ff)
+    attention = n_l * 2 * 2 * inner * (L ** 2).sum()
+    head = len(L) * 2 * (d * d + d * 2)
+    return dict(total=(linear + attention + head) / 1e9, linear=linear / 1e9, attention=attention / 1e9)
 
 
 # ============================================================================ batching
@@ -558,9 +748,12 @@ def kd_loss(z_s, y, z_t=None, alpha=(1.0, 1.0), T=2.0):
 def train_classifier(model, seqs_tr, Ytr, seqs_dev, Ydev, pad_id, device, amp, out, *,
                      epochs=5, bs=32, lr=1e-4, head_lr=1e-3, emb_lr=None, warmup=0.06,
                      evals_per_epoch=4, seed=0, Ztr=None, alpha=(1.0, 1.0), T=2.0,
-                     max_steps=0, resume=True, log_every=200):
-    """Same loop as the kd6 students. Keeps the checkpoint with the best dev mean F1 (dev-tuned
-    thresholds); writes out/model.pt, out/best.json, out/last.pt (for resuming)."""
+                     max_steps=0, resume=True, log_every=200, select="best", fixed_thr=None):
+    """Same loop as the kd6 students. select="best": keeps the checkpoint with the best dev mean F1
+    (dev-tuned thresholds). select="last" (full-data training, dev rows are IN the training set so
+    dev cannot pick anything): keeps the final weights and records `fixed_thr` (the thresholds of
+    the held-out twin run); dev scores are still logged but are in-sample.
+    Writes out/model.pt, out/best.json, out/last.pt (for resuming)."""
     from transformers import get_linear_schedule_with_warmup
     emb_params = [model.encoder.get_input_embeddings().weight] if emb_lr else []
     emb_ids = {id(p) for p in emb_params}
@@ -624,14 +817,19 @@ def train_classifier(model, seqs_tr, Ytr, seqs_dev, Ydev, pad_id, device, amp, o
                 log.append({"step": step, "dev": r, "thr": thr, "elapsed_min": (time.time() - t0) / 60})
                 print(f"[dev] step {step}: vuln F1 {r['Vulnerability']['f1']:.4f} MAT F1 {r['MAT']['f1']:.4f} "
                       f"mean {f:.4f} thr {thr}", flush=True)
-                if f > best:
+                if f > best and select == "best":
                     best = f
                     torch.save(model.state_dict(), f"{out}/model.pt")
                     save_json({"thresholds": thr, "step": step, "dev": r}, f"{out}/best.json")
                 save_last()
             if step >= total:
                 break
-    print(f"training done ({(time.time() - t0) / 60:.1f} min this session), best dev mean F1 {best:.4f}")
+    if select == "last":
+        torch.save(model.state_dict(), f"{out}/model.pt.tmp"); os.replace(f"{out}/model.pt.tmp", f"{out}/model.pt")
+        save_json({"thresholds": list(fixed_thr), "step": step, "dev": None, "select": "last",
+                   "note": "full-data training: thresholds from the held-out twin run"}, f"{out}/best.json")
+    print(f"training done ({(time.time() - t0) / 60:.1f} min this session), "
+          + (f"best dev mean F1 {best:.4f}" if select == "best" else "kept the final weights (full data)"))
     model.load_state_dict(torch.load(f"{out}/model.pt", map_location=device))
     return best, log
 
@@ -749,11 +947,19 @@ def export_run(out, clf, tok, cfg):
 
 
 def load_run(path, device):
-    """Loads an exported run (path/export/ or path itself) or a legacy kd6 student folder
-    (encoder/, head.pt, tokenizer/, student_result.json). Returns (classifier, tokenizer, cfg)."""
+    """Loads an exported run (path/export/ or path itself), a legacy kd6 student folder
+    (encoder/, head.pt, tokenizer/, student_result.json) or the export of
+    codet5-small-domain-tokenizer-train_kaggle.ipynb (encoder/, head.pt, tokenizer/, meta.json).
+    Returns (classifier, tokenizer, cfg)."""
     ex = os.path.join(path, "export") if os.path.isdir(os.path.join(path, "export")) else path
     if os.path.exists(f"{ex}/model_config.json"):
         cfg = json.load(open(f"{ex}/model_config.json"))
+    elif os.path.exists(f"{ex}/meta.json"):
+        m = json.load(open(f"{ex}/meta.json"))
+        enc_cfg = json.load(open(f"{ex}/encoder/config.json"))
+        cfg = {"name": os.path.basename(os.path.normpath(path)), "layers": enc_cfg["num_layers"],
+               "max_len": m["max_len"], "thresholds": m.get("thresholds"), "legacy": True, "kd": False,
+               "seed": 0}
     else:
         r = json.load(open(f"{ex}/student_result.json"))
         cfg = {"name": os.path.basename(os.path.normpath(path)), "layers": r["config"]["layers"],

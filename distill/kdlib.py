@@ -751,9 +751,10 @@ def sparse_logits(W, b, X, bs=8192):
 
 # ============================================================================ student results
 def save_student_result(out, *, student, variant, seed, config, dev_probs, dev_labels, thresholds, test_scores,
-                        timing):
+                        timing, extra=None):
     """Uniform result file read by kd7_compare_students. timing: {'dynamic': {...}, 'max': {...}}
-    with runtime_s and gflops measured on the public test split."""
+    with runtime_s and gflops measured on the public test split. extra: more keys for the file
+    (e.g. kd6's scores without the regex rule)."""
     np.save(f"{out}/dev_probs.npy", np.asarray(dev_probs, np.float32))
     np.save(f"{out}/dev_labels.npy", np.asarray(dev_labels, np.int8))
     for k, t in timing.items():
@@ -761,7 +762,7 @@ def save_student_result(out, *, student, variant, seed, config, dev_probs, dev_l
         t["score_hidden_2x"] = composite(test_scores["Average"]["f1"], 2 * t["runtime_s"], 2 * t["gflops"])
     res = dict(student=student, variant=variant, seed=seed, config=config, thresholds=thresholds,
                dev=scores(np.asarray(dev_labels), np.asarray(dev_probs), thresholds), test=test_scores,
-               timing=timing, hardware=hardware())
+               timing=timing, hardware=hardware(), **(extra or {}))
     save_json(res, f"{out}/student_result.json")
     print(f"[{student}/{variant}/seed{seed}] test mean F1 {test_scores['Average']['f1']:.4f} | " + " | ".join(
         f"{k}: {t['runtime_s']:.1f}s {t['gflops']:,.0f} GFLOPs score {t['score']:.4f}" for k, t in timing.items()))

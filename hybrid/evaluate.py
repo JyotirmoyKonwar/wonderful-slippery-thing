@@ -91,6 +91,8 @@ def main():
                   padding="max_length" if a.padding == "max" else True, return_tensors="pt")
         ii, am = enc["input_ids"].to(device), enc["attention_mask"].to(device)
         wx = csr_to_torch(W[ids], device)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         begin = time.time()
         with torch.no_grad(), torch.autocast(device_type=device.type, enabled=amp):
             with torch.profiler.profile(with_flops=True) as p:
@@ -102,18 +104,24 @@ def main():
         total_flops += sum(k.flops for k in p.key_averages()) / 1e9
         probs[ids] = torch.sigmoid(logits.float()).cpu().numpy()
 
-    runtime, gflops = total_time / a.reps, total_flops / a.reps
+    runtime, gflops_profiler = total_time / a.reps, total_flops / a.reps
+    # The torch profiler counts 0 FLOPs for the sparse wide-branch matmul: add it by hand
+    # (one multiply-add per non-zero per output). Like kd4, the score uses the larger total.
+    gflops_wide = 2 * 2 * W.nnz / 1e9
+    gflops = gflops_profiler + gflops_wide
     if targs.get("regex_or", 0):
         probs = regex_or(probs, X)  # string check outside the timed region, like tokenisation
     res = scores(Y, probs, thr)
     f1 = res["Average"]["f1"]
     out = {"padding": a.padding, "device": str(device), "n": len(X), "f1": res,
-           "runtime_s": runtime, "gflops": gflops, "tfidf_s": t_lex,
+           "runtime_s": runtime, "gflops": gflops, "gflops_profiler": gflops_profiler,
+           "gflops_wide_analytic": gflops_wide, "tfidf_s": t_lex, "regex_or_outside_model": bool(targs.get("regex_or", 0)),
            "score": composite(f1, runtime, gflops)}
     json.dump(out, open(os.path.join(a.run, f"eval_{a.padding}_{device.type}.json"), "w"), indent=2)
     for k, m in res.items():
         print(f"{k:14s} P {m['precision']:.3f} R {m['recall']:.3f} F1 {m['f1']:.3f}")
-    print(f"runtime {runtime:.2f}s  GFLOPs {gflops:,.0f}  (tf-idf {t_lex:.1f}s)  on {device}")
+    print(f"runtime {runtime:.2f}s  GFLOPs {gflops:,.0f} (profiler {gflops_profiler:,.0f} + sparse {gflops_wide:,.2f})"
+          f"  (tf-idf {t_lex:.1f}s, not timed)  on {device}")
     print(f"composite score {out['score']:.4f}")
 
 

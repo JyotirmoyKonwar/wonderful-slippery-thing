@@ -1,10 +1,15 @@
-"""Build the teacher-ensemble distillation notebooks (DISTILLATION_PLAN.md) into notebooks/kd*.ipynb.
+"""Build the teacher-ensemble distillation pipeline (DISTILLATION_PLAN.md): distill/stages/kd*.py
+and notebooks/kd_all_colab, kd_all_server, kd_bench_t4.
 
 Each notebook embeds the current distill/kdlib.py (and distill/lexical.py or hybrid/*.py where
 needed) via %%writefile, so it runs on Kaggle/Colab without cloning the repo. Re-run after
 editing any of those files:
 
-    python distill/make_notebooks.py
+    python distill/make_notebooks.py                     # stages + kd_all/kd_bench notebooks
+    python distill/make_notebooks.py --stage-notebooks   # also the single-stage notebooks below
+    python distill/make_notebooks.py --force             # also overwrite notebooks that have run outputs
+
+A notebook that already holds run outputs (kd_all_server.ipynb) is never overwritten without --force.
 
 Order and hardware (outputs of one notebook are inputs of the next; on Kaggle attach the
 earlier notebook's output with "Add data", it is found automatically under /kaggle/input):
@@ -84,9 +89,19 @@ def save(name, cells):
                                                      "name": "python3"},
                                       "language_info": {"name": "python"}, "accelerator": "GPU"},
           "nbformat": 4, "nbformat_minor": 5}
-    with open(os.path.join(NB_DIR, name), "w") as f:
+    path = os.path.join(NB_DIR, name)
+    if os.path.exists(path) and not FORCE:
+        old = json.load(open(path))
+        if any(c.get("outputs") for c in old.get("cells", [])):
+            # e.g. kd_all_server.ipynb holds the outputs of the real run: regenerating would erase them
+            print(f"kept {os.path.join('notebooks', name)}: it has run outputs (use --force to overwrite)")
+            return
+    with open(path, "w") as f:
         json.dump(nb, f, indent=1)
     print("wrote", os.path.join("notebooks", name))
+
+
+FORCE = False
 
 
 # ============================================================================ kd0
@@ -685,14 +700,23 @@ for variant in VARIANTS:
                        micro_bs=MICRO_BS, lr=LR, head_lr=HEAD_LR, emb_lr=EMB_LR if DOMAIN_TOK else None,
                        evals_per_epoch=EVALS_PER_EPOCH, seed=SEED, Ztr=Ztr if variant == "kd" else None,
                        alpha=ALPHA, T=KD_T, max_steps=MAX_STEPS)
-    Pdev = K.regex_or(K.sigmoid(K.predict_logits(model, S_dev, tok.pad_token_id, device, amp)), Xdev)
+    Pdev_model = K.sigmoid(K.predict_logits(model, S_dev, tok.pad_token_id, device, amp))
+    Pdev = K.regex_or(Pdev_model, Xdev)
     thr = K.best_thresholds(Ydev, Pdev)
+    thr_model = K.best_thresholds(Ydev, Pdev_model)   # the model alone, no regex rule (see no_regex below)
     timing, Pte = {}, None
     for padding in ["dynamic", "max"]:
         P, rt, gf = K.benchmark_classifier(model, tok, d["Xte"], MAX_LEN, device, amp, padding, BENCH_BS, REPS)
         timing[padding] = {"runtime_s": rt, "gflops": gf}
         Pte = P if Pte is None else Pte
         print(f"{padding:7s} padding: runtime {rt:.1f}s, {gf:,.0f} GFLOPs")
+    # The regex OR reads the FULL text, so with MAX_LEN 256 it rescues MAT tags the model never saw
+    # (S4: dev mean F1 0.891 without it). Record both, so the numbers are comparable with final/,
+    # which has no regex.
+    no_regex = {"dev": K.scores(Ydev, Pdev_model, thr_model), "test": K.scores(d["Yte"], Pte, thr_model),
+                "thresholds": thr_model}
+    print(f"without the regex rule: dev mean F1 {no_regex['dev']['Average']['f1']:.4f} | "
+          f"test mean F1 {no_regex['test']['Average']['f1']:.4f}")
     Pte = K.regex_or(Pte, d["Xte"])            # string check, outside the timed region like tokenisation
     res_te = K.scores(d["Yte"], Pte, thr)
     display(K.score_table(res_te))
@@ -705,7 +729,8 @@ for variant in VARIANTS:
                           config=dict(model_id=MODEL_ID, init_ckpt=INIT_CKPT, layers=LAYERS, domain_tok=DOMAIN_TOK,
                                       max_len=MAX_LEN, alpha=ALPHA, T=KD_T, soft_targets=st_path, epochs=EPOCHS,
                                       normalize_whitespace=DOMAIN_TOK, regex_or=True, bench_bs=BENCH_BS),
-                          dev_probs=Pdev, dev_labels=Ydev, thresholds=thr, test_scores=res_te, timing=timing)
+                          dev_probs=Pdev, dev_labels=Ydev, thresholds=thr, test_scores=res_te, timing=timing,
+                          extra={"no_regex": no_regex})
     del model; gc.collect(); torch.cuda.empty_cache() if device.type == "cuda" else None
 """),
 ]
@@ -1073,6 +1098,34 @@ print("Next: re-time every student on a T4 with kd_bench_t4.")
 ]
 kd_all = kd_all_head + KD_ALL_BODY
 
+# kd_soft_targets_colab: only the teacher stages (kd1 -> kd2 -> kd3), writing COLAB_ROOT/kd/kd3_soft_targets/
+# soft_targets.npz for the final sweep's KD runs. Run headless by final/notebooks/colab_runner.ipynb (Drive
+# is already mounted there), or by hand on Colab.
+_settings = "".join(kd_all_head[5]["source"])
+assert '"/content/drive/MyDrive/nlbse27_runs/kd"' in _settings and 'STAGES    = ["kd0", "kd1", "kd2", "kd3", "students", "kd7"]' in _settings
+_settings = (_settings.replace('"/content/drive/MyDrive/nlbse27_runs/kd"', '"/content/drive/MyDrive/nlbse27/kd"')
+             .replace('STAGES    = ["kd0", "kd1", "kd2", "kd3", "students", "kd7"]',
+                      'STAGES    = ["kd1", "kd2", "kd3"]   # teachers + soft targets only (no students)')
+             .replace('TEACHER_SET = "auto"', 'TEACHER_SET = "all"'))
+kd_soft_targets_colab = [
+    md("""
+# kd_soft_targets_colab — teacher soft targets for the final sweep's KD runs
+
+Runs kd1 (2-fold UniXcoder + CodeT5-small teachers), kd2 (lexical teacher) and kd3 (stack) from
+`kd_all_colab`, nothing else. Output: `MyDrive/nlbse27/kd/kd3_soft_targets/soft_targets.npz`, which the
+`f1_train_L2_pretrained_kd_s0` and `f2_prune_L4_prune_f512_h4_kd_s0` notebooks read. Resumable like
+kd_all. About 3–4 h on an A100. `colab_runner` starts it when `BUILD_SOFT_TARGETS = True`.
+"""),
+    GPU,
+    code("""
+import os
+if not os.path.isdir("/content/drive/MyDrive"):
+    from google.colab import drive
+    drive.mount("/content/drive")
+"""),
+    PIP, md("## Settings"), code(_settings),
+] + KD_ALL_BODY
+
 # ============================================================================ kd_all (own GPU server)
 kd_all_server = [
     md("""
@@ -1424,15 +1477,17 @@ subprocess.run([sys.executable, "-u", "distill/stages/kd7.py"], env=env, check=T
 
 
 if __name__ == "__main__":
-    save("kd0_ensemble_gate.ipynb", kd0)
-    save("kd1_teacher_crossfit.ipynb", kd1)
-    save("kd2_lexical_teacher.ipynb", kd2)
-    save("kd3_stack_soft_targets.ipynb", kd3)
-    save("kd4_student_s1_linear.ipynb", kd4)
-    save("kd5_student_s2_hybrid.ipynb", kd5)
-    save("kd6_student_s3_codet5.ipynb", kd6)
-    save("kd7_compare_students.ipynb", kd7)
+    import sys
+    FORCE = "--force" in sys.argv
+    # The per-stage notebooks kd0..kd7 were removed from notebooks/ (kd_all runs the generated
+    # distill/stages/kd*.py instead). `--stage-notebooks` writes them again for running one stage by hand.
+    if "--stage-notebooks" in sys.argv:
+        for i, (n, cells) in enumerate(STAGE_NBS.items()):
+            save(["kd0_ensemble_gate", "kd1_teacher_crossfit", "kd2_lexical_teacher", "kd3_stack_soft_targets",
+                  "kd4_student_s1_linear", "kd5_student_s2_hybrid", "kd6_student_s3_codet5",
+                  "kd7_compare_students"][i] + ".ipynb", cells)
     write_stages()
     save("kd_all_colab.ipynb", kd_all)
+    save("kd_soft_targets_colab.ipynb", kd_soft_targets_colab)
     save("kd_all_server.ipynb", kd_all_server)
     save("kd_bench_t4.ipynb", kd_bench_t4)
