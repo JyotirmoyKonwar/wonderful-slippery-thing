@@ -166,6 +166,12 @@ of the chosen configuration as the submission model.
 
 The final model inside the **organisers' unmodified evaluation loop** (`CodeBERT_baseline.ipynb`: whole test set
 tokenised with `padding=True`, batches of 600, profiler + 10 repetitions, `sigmoid > 0.5`). `SubmissionModel`
-returns `.logits` like a Hugging Face classifier; the tokenizer normalises whitespace itself, `FastT5` keeps the cost
+returns `.logits` like a Hugging Face classifier; the tokenizer normalises whitespace itself, `PackedT5` keeps the cost
 independent of the padding, and the dev-tuned thresholds are folded into the logits (`z − log(t / (1 − t))`), so the
-official 0.5 cut reproduces them exactly. `MODEL_DIR = ""` uses f9's final model on Drive.
+official 0.5 cut reproduces them exactly. `FINAL_RUN = "L4_prune_f512_h8_s0"` (the final model) is loaded from
+`RUNS_ROOT/FINAL_RUN/export`; `INFERENCE = "packed"` is the path timed on the T4 (score 0.9541). `"fast"` (`FastT5`)
+gives the same logits with fewer kernels but was not timed on a T4 (the Colab quota ran out).
+
+**Outcome of the improvement round (2026-11-26):** the recovery variants (1–3) and the full-data retrain (4, run on
+Kaggle) all scored below the winner on validation (0.9360–0.9366 vs 0.9390), so the final model is the held-out
+`L4_prune_f512_h8_s0`; steps 5–8 were not run. See `RESULTS.md`.

@@ -303,7 +303,7 @@ The incumbent (S3 labels-only, L4, seed 0) is scored by `f9_bench_compare`, not 
 4. **KD on the 2-layer student gives +0.0018 dev F1, not significant** (p = 0.16, CI includes 0). This matches the earlier S1–S4 result that KD is worth at most +0.002. It costs the 5-hour teacher pipeline, so it is not worth it.
 5. **No small student matches L4 on dev.** The best 2- or 3-block run on dev is L3 pretrained (0.9293), 0.003–0.005 below L4.
 
-### Expected score trade-off (estimate, pending `f9`)
+### Expected score trade-off (estimate made before `f9`; superseded by the measured table at the top)
 
 GFLOPs and runtime for the seven runs had not been measured when this was written (`f9_bench_compare` was still running). Taking each removed block as about 25% of S3's compute (115,929 GFLOPs, 25.8 s on a T4), the efficiency terms move by about +0.0032 per block removed at the public size and about twice that at the hidden 2× size, while 0.01 of mean F1 costs 0.006. Using the dev F1 above:
 

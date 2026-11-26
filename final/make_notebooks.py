@@ -1185,7 +1185,8 @@ def submission_notebook():
         FINAL_RUN  = "L4_prune_f512_h8_s0"   # the final model (val F1 0.9390, T4 score 0.9541); "" = f9's choice
         MODEL_DIR  = ""   # folder with encoder/, head.pt, tokenizer/, model_config.json ("" = RUNS_ROOT/FINAL_RUN/export)
         COLAB_ROOT = "/content/drive/MyDrive/nlbse27"
-        INFERENCE  = "fast"   # fast (FastT5) | packed (PackedT5) | plain (no wrapper)
+        INFERENCE  = "packed" # packed (PackedT5: the path timed on the T4, score 0.9541) | fast (FastT5: same logits,
+                              # fewer kernels, not yet timed on a T4) | plain (no wrapper)
         SMOKE      = False
         GPU, HF_TOKEN, HF_HOME, DATA_DIR = "0", "", "", ""
         RUNS_ROOT, OLD_RUNS = "final_runs", ""
