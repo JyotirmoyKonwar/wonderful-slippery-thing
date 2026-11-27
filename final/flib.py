@@ -558,10 +558,16 @@ def kd_loss(z_s, y, z_t=None, alpha=(1.0, 1.0), T=2.0):
 def train_classifier(model, seqs_tr, Ytr, seqs_dev, Ydev, pad_id, device, amp, out, *,
                      epochs=5, bs=32, lr=1e-4, head_lr=1e-3, emb_lr=None, warmup=0.06,
                      evals_per_epoch=4, seed=0, Ztr=None, alpha=(1.0, 1.0), T=2.0,
-                     max_steps=0, resume=True, log_every=200):
+                     max_steps=0, resume=True, log_every=200, label_smooth=0.0, ema=0.0):
     """Same loop as the kd6 students. Keeps the checkpoint with the best dev mean F1 (dev-tuned
-    thresholds); writes out/model.pt, out/best.json, out/last.pt (for resuming)."""
+    thresholds); writes out/model.pt, out/best.json, out/last.pt (for resuming).
+    label_smooth: hard targets become y(1-e)+e/2, so the ~1-3% of labels the code can't explain are
+    not memorised to zero loss. ema: decay of an exponential moving average of the weights; when set,
+    the average is what gets evaluated and saved."""
     from transformers import get_linear_schedule_with_warmup
+    from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
+    avg = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(ema)) if ema else None
+    evm = avg.module if ema else model     # the weights that are evaluated and saved
     emb_params = [model.encoder.get_input_embeddings().weight] if emb_lr else []
     emb_ids = {id(p) for p in emb_params}
     groups = [{"params": [p for p in model.encoder.parameters() if id(p) not in emb_ids], "lr": lr,
@@ -590,11 +596,14 @@ def train_classifier(model, seqs_tr, Ytr, seqs_dev, Ydev, pad_id, device, amp, o
         ck = torch.load(f"{out}/last.pt", map_location=device, weights_only=False)
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         scaler.load_state_dict(ck["scaler"]); best, step, log = ck["best"], ck["step"], ck["log"]
+        if ema:
+            avg.load_state_dict(ck["ema"])
         print(f"resumed at step {step}/{total}, best dev mean F1 {best:.4f}")
 
     def save_last():
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                    "scaler": scaler.state_dict(), "best": best, "step": step, "log": log}, f"{out}/last.pt.tmp")
+                    "scaler": scaler.state_dict(), "best": best, "step": step, "log": log,
+                    "ema": avg.state_dict() if ema else None}, f"{out}/last.pt.tmp")
         os.replace(f"{out}/last.pt.tmp", f"{out}/last.pt")
 
     print(f"{steps_per_epoch} steps/epoch, {total} total steps, eval every {eval_every}, "
@@ -608,25 +617,28 @@ def train_classifier(model, seqs_tr, Ytr, seqs_dev, Ydev, pad_id, device, amp, o
             with torch.autocast(device_type=device.type, dtype=amp, enabled=amp is not None):
                 logits = model(ii, am)
             zt = None if Zt is None else Zt[ids].to(device)
-            loss = kd_loss(logits.float(), Yt[ids].to(device), zt, alpha, T)
+            y = Yt[ids].to(device)
+            loss = kd_loss(logits.float(), y * (1 - label_smooth) + label_smooth / 2, zt, alpha, T)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); sched.step()
+            if ema:
+                avg.update_parameters(model)
             step += 1
             if step % log_every == 0:
                 el = (time.time() - t0) / (step - step0)
                 print(f"step {step}/{total} ep {ep + 1} loss {loss.item():.4f} {el:.3f}s/step "
                       f"eta {(total - step) * el / 60:.0f}min", flush=True)
             if step % eval_every == 0 or step == total:
-                Pdev = sigmoid(predict_logits(model, seqs_dev, pad_id, device, amp))
+                Pdev = sigmoid(predict_logits(evm, seqs_dev, pad_id, device, amp))
                 thr = best_thresholds(Ydev, Pdev); r = scores(Ydev, Pdev, thr); f = r["Average"]["f1"]
                 log.append({"step": step, "dev": r, "thr": thr, "elapsed_min": (time.time() - t0) / 60})
                 print(f"[dev] step {step}: vuln F1 {r['Vulnerability']['f1']:.4f} MAT F1 {r['MAT']['f1']:.4f} "
                       f"mean {f:.4f} thr {thr}", flush=True)
                 if f > best:
                     best = f
-                    torch.save(model.state_dict(), f"{out}/model.pt")
+                    torch.save(evm.state_dict(), f"{out}/model.pt")
                     save_json({"thresholds": thr, "step": step, "dev": r}, f"{out}/best.json")
                 save_last()
             if step >= total:

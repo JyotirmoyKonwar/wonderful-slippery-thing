@@ -44,6 +44,21 @@ PRUNE_RUNS = [
      "f512_h4 recovered with distillation from the unpruned S3 itself (teacher logits take ~1 min, no 5-hour pipeline)."),
 ]
 
+# Round 2: F1 levers on the chosen f512_h8, all pruned from the same S3. The errors left are labels the
+# function text can't explain (see RESULTS.md), so these target variance and memorising those labels.
+F1_RUNS = [
+    ("L4_prune_f512_h8_s1", dict(SEED=1)),                       # seed controls: how big is noise?
+    ("L4_prune_f512_h8_s2", dict(SEED=2)),
+    ("L4_prune_f512_h8_ls10_s0", dict(LS=0.1)),                  # label smoothing
+    ("L4_prune_f512_h8_ema_s0", dict(EMA=0.999)),                # weight moving average
+    ("L4_prune_f512_h8_e6_s0", dict(EPOCHS=6)),                  # longer recovery
+    ("L4_prune_f512_h8_ls10_ema_e6_s0", dict(LS=0.1, EMA=0.999, EPOCHS=6)),
+]
+# + the same on ALL of train, public split for checkpoint/thresholds (rules allow it). Kept out of f9's
+# dev-based decision (their dev rows are training rows); same architecture, so same runtime/GFLOPs.
+FULL_RUNS = [(n.replace("_s0", "_full_s0"), dict(o, FULL=True)) for n, o in
+             [("L4_prune_f512_h8_s0", {}), F1_RUNS[-1]]]
+
 KERNEL = {"display_name": "Python 3", "language": "python", "name": "python3"}
 
 
@@ -102,7 +117,7 @@ print("reads  :", OLD_RUNS or "-", "(read only)")
 
 def train_notebook(run, over, why, prefix="f1_train_"):
     s = dict(LAYERS=4, INIT="pretrained", KD=False, SEED=0, EPOCHS=5, LR=1e-4, HEAD_LR=1e-3, EMB_LR=5e-4,
-             FFN=0, HEADS=0, SELF_KD=False)
+             FFN=0, HEADS=0, SELF_KD=False, LS=0.0, EMA=0.0, FULL=False)
     s.update(over)
     settings = f'''
     # SETTINGS ({run})
@@ -119,6 +134,9 @@ def train_notebook(run, over, why, prefix="f1_train_"):
     EPOCHS, BS = {s["EPOCHS"]}, 32
     LR, HEAD_LR, EMB_LR = {s["LR"]}, {s["HEAD_LR"]}, {s["EMB_LR"]}   # encoder / head / embedding table
     MAX_LEN    = 512
+    LS         = {s["LS"]}          # label smoothing of the hard targets (0 = off)
+    EMA        = {s["EMA"]}          # decay of a weight moving average that is evaluated and saved (0 = off)
+    FULL       = {s["FULL"]}        # True: train on ALL of train; the public split picks the checkpoint and thresholds
     ALPHA, KD_T = (0.3, 0.1), 2.0   # KD only: weight of the hard loss per task, temperature
 
     GPU        = "0"            # CUDA_VISIBLE_DEVICES (Colab has one GPU: keep "0")
@@ -164,7 +182,8 @@ def train_notebook(run, over, why, prefix="f1_train_"):
         md("## Data and tokenizer"),
         code('''
         CONFIG = (f"L{LAYERS}_prune_f{FFN}_h{HEADS}" if INIT == "prune" else f"L{LAYERS}_{INIT}") + \
-                 ("_kd" if KD else "") + ("_skd" if SELF_KD else "")
+                 ("_kd" if KD else "") + ("_skd" if SELF_KD else "") + (f"_ls{round(LS * 100)}" if LS else "") + \
+                 ("_ema" if EMA else "") + (f"_e{EPOCHS}" if INIT == "prune" and EPOCHS != 3 else "") + ("_full" if FULL else "")
         RUN = f"{CONFIG}_s{SEED}"
         OUT = os.path.join(RUNS_ROOT, RUN)
         guard_path(OUT, OLD_RUNS)
@@ -184,6 +203,10 @@ def train_notebook(run, over, why, prefix="f1_train_"):
         d = load_data(DATA_DIR, sample=3000 if SMOKE else 0, test_sample=1000 if SMOKE else 0)
         Xtr, Xdev = rows(d, d["idx_tr"]), rows(d, d["idx_dev"])
         Ytr, Ydev = d["Y"][d["idx_tr"]], d["Y"][d["idx_dev"]]
+        if FULL:   # allowed by the rules: the public split is for "model tuning, selection, and validation"
+            Xtr, Ytr = Xtr + Xdev, np.concatenate([Ytr, Ydev])
+            Xdev, Ydev = d["Xte"], d["Yte"]
+            print(f"FULL: training on all {len(Xtr)} train rows; checkpoint and thresholds from the public split")
         t = time.time()
         S_tr, S_dev = pretokenize(tok, Xtr, MAXLEN), pretokenize(tok, Xdev, MAXLEN)
         L = np.array([len(x) for x in S_dev])
@@ -250,7 +273,7 @@ def train_notebook(run, over, why, prefix="f1_train_"):
         else:
             train_classifier(model, S_tr, Ytr, S_dev, Ydev, PAD, device, amp, OUT, epochs=EPOCHS, bs=BS, lr=LR,
                              head_lr=HEAD_LR, emb_lr=EMB_LR, seed=SEED, Ztr=Ztr, alpha=ALPHA, T=KD_T,
-                             max_steps=40 if SMOKE else 0, log_every=10 if SMOKE else 200)
+                             max_steps=40 if SMOKE else 0, log_every=10 if SMOKE else 200, label_smooth=LS, ema=EMA)
         train_min = (time.time() - t_train) / 60
         '''),
         md("## Evaluate, check the padding-robust wrapper, export\n"
@@ -411,9 +434,11 @@ def bench_notebook():
             ex = os.path.join(path, "export")
             name = json.load(open(os.path.join(ex, "model_config.json")))["name"]
             key = dict(modes=MODES if BENCH else [], reps=reps, plain=bool(TIME_PLAIN and name == INCUMBENT),
-                       smoke=SMOKE, mtime=os.path.getmtime(os.path.join(ex, "head.pt")))
+                       smoke=SMOKE, head=hashlib.md5(open(os.path.join(ex, "head.pt"), "rb").read()).hexdigest())
             cf = os.path.join(CACHE, name)
-            if os.path.exists(cf + ".json") and json.load(open(cf + ".json"))["key"] == key:
+            old = json.load(open(cf + ".json"))["key"] if os.path.exists(cf + ".json") else None
+            drop = lambda k: {a: b for a, b in k.items() if a not in ("mtime", "head")}
+            if old == key or (old and "mtime" in old and drop(old) == drop(key)):   # "mtime": entries from round 1
                 c = json.load(open(cf + ".json"))
                 rows_out.append(c["row"]); probs[name] = (np.load(cf + ".npy"), c["thr"])
                 print(f"{name:24s} cached: dev {c['row']['dev_f1']:.4f} val {c['row']['val_f1']:.4f}")
@@ -593,6 +618,8 @@ def colab_all_notebook():
         import os   # everything is written under ROOT: Kaggle's output folder, or Google Drive on Colab
         ROOT     = "/kaggle/working/nlbse27_runs" if os.path.isdir("/kaggle/working") else "/content/drive/MyDrive/nlbse27_runs"
         RUNS     = {prune!r}
+        F1_RUNS  = {F1_RUNS!r}
+        FULL_RUNS = {FULL_RUNS!r}
         EXTRA    = []    # optional depth runs before pruning, e.g. ["L3_pretrained_s0", "L2_pretrained_s0", "L2_s3_s0"]
         HF_TOKEN = ""    # optional; everything used is public
         SMOKE    = False # True: the whole chain on 3,000 rows in a few minutes, into *_smoke folders
@@ -605,7 +632,8 @@ def colab_all_notebook():
         os.makedirs(WORK, exist_ok=True)
         open(os.path.join(WORK, "flib.py"), "w").write(FLIB)
         import glob, shutil   # Kaggle: earlier progress attached as an input dataset -> copied into ROOT once
-        for src in sorted(glob.glob("/kaggle/input/**/nlbse27_runs", recursive=True))[:1]:
+        for src in sorted(glob.glob("/kaggle/input/**/nlbse27_runs", recursive=True),   # newest progress first
+                  key=lambda p: not os.path.exists(f"{p}/final/f9_decision.json"))[:1]:
             if not os.path.exists(f"{ROOT}/final"):
                 shutil.copytree(src, ROOT, dirs_exist_ok=True)
                 print("restored earlier progress from", src)
@@ -615,11 +643,12 @@ def colab_all_notebook():
         LOGS = f"{FINAL}{SUFFIX}/_logs"
         os.makedirs(LOGS, exist_ok=True)
 
-        def run(script, name, **over):
+        def run(script, name, gpu="0", echo=True, **over):
             """Runs one embedded notebook as a Python subprocess (frees GPU memory between runs)."""
-            if name != "f9" and os.path.exists(f"{FINAL}{SUFFIX}/{name}/result.json"):
+            over.setdefault("RUNS_ROOT", FINAL)
+            if name != "f9" and os.path.exists(f"{over['RUNS_ROOT']}{SUFFIX}/{name}/result.json"):
                 print(f"{name}: finished earlier, skipped"); return True
-            over.update(SMOKE=SMOKE, HF_TOKEN=HF_TOKEN, RUNS_ROOT=FINAL, GPU="0")
+            over.update(SMOKE=SMOKE, HF_TOKEN=HF_TOKEN, GPU=gpu)
             cells = SCRIPTS[script]
             src = "\\n\\n".join([cells[0], "\\n".join(f"{k} = {v!r}" for k, v in over.items())] + cells[1:])
             path = os.path.join(WORK, f"{name}.py")
@@ -629,10 +658,29 @@ def colab_all_notebook():
                 p = subprocess.Popen([sys.executable, "-u", path], cwd=WORK, text=True,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 for line in p.stdout:
-                    print(line, end=""); lf.write(line)
+                    lf.write(line); lf.flush()
+                    if echo or line.startswith("=="):
+                        print(line if echo else f"[{name}] {line}", end="", flush=True)
             if p.wait():
                 print(f"!! {name} failed (exit {p.returncode}); full log: {LOGS}/{name}.log", flush=True)
             return p.returncode == 0
+
+        def run_many(jobs):
+            """jobs: (script, name, overrides). One job per GPU at a time (Kaggle T4 x2 runs two at once).
+            Only start/finish lines are printed; each job's full output is in LOGS/<name>.log."""
+            import queue, concurrent.futures as cf
+            n = max(1, len(subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.splitlines()))
+            gpus = queue.Queue(); [gpus.put(str(i)) for i in range(n)]
+            def one(job):
+                g = gpus.get()
+                try:
+                    return run(job[0], job[1], gpu=g, echo=n == 1, **job[2])
+                finally:
+                    gpus.put(g)
+            print(f"{len(jobs)} jobs on {n} GPU(s)")
+            with cf.ThreadPoolExecutor(n) as ex:
+                ok = list(ex.map(one, jobs))
+            return [j[1] for j, o in zip(jobs, ok) if not o]
         '''),
         md("## 1 · Domain tokenizer"),
         code('''
@@ -670,8 +718,23 @@ def colab_all_notebook():
         md("## 3 · Extra depth runs and prune runs\nA failed run is reported and skipped; the rest carry on."),
         code('''
         failed = [n for n in EXTRA if not run(f"f1_train_{n}", n, OLD_RUNS=S3, S3_RUN="export")]
-        failed += [n for n in RUNS if not run(f"f2_prune_{n}", n, OLD_RUNS=S3, S3_RUN="export")]
+        failed += run_many([(f"f2_prune_{n}", n, dict(OLD_RUNS=S3, S3_RUN="export")) for n in RUNS])
         print("failed:", failed or "none")
+        '''),
+        md("## 3b · F1 round: seeds, label smoothing, weight averaging, longer recovery, all of train\n"
+           "Every job prunes the same S3 to f512_h8. `F1_RUNS` are compared on dev by f9. `FULL_RUNS` train "
+           "on all of train and pick checkpoint/thresholds on the public split; they are written to "
+           "`final_full/` so f9's dev-based choice can't see them (their dev rows were trained on)."),
+        code('''
+        failed = run_many([("f2_prune_L4_prune_f512_h8_s0", n, dict(o, OLD_RUNS=S3, S3_RUN="export")) for n, o in F1_RUNS] +
+                          [("f2_prune_L4_prune_f512_h8_s0", n, dict(o, OLD_RUNS=S3, S3_RUN="export", RUNS_ROOT=f"{ROOT}/final_full"))
+                           for n, o in FULL_RUNS])
+        print("failed:", failed or "none")
+        import json as _j
+        for n, _ in FULL_RUNS:
+            f = f"{ROOT}/final_full{SUFFIX}/{n}/result.json"
+            if os.path.exists(f):
+                print(f"{n}: public mean F1 {_j.load(open(f))['validation']['Average']['f1']:.4f} (thresholds tuned on public)")
         '''),
         md("## 4 · f9: time, compare, decide"),
         code('''
