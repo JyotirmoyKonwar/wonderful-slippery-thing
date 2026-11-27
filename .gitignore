@@ -31,3 +31,12 @@ students_for_bench/
 
 
 final_runs/
+
+# Latex
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+
+last_year/

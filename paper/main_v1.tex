@@ -1,0 +1,158 @@
+\documentclass[conference]{IEEEtran}
+% NLBSE'27 Tool Competition entry. ICSE'27 format (IEEEtran conference, 10pt), 2--4 pages.
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\sisetup{group-separator={,},group-minimum-digits=4}
+\newcommand{\fe}{\textsf{f512\_h8}}
+
+\begin{document}
+
+\title{A 23M-Parameter Pruned CodeT5 Encoder for\\Cost-Aware Vulnerability and SATD Classification}
+
+% The tools page says submissions "need not be double-blind"; the NLBSE CfP on researchr says
+% "anonymized". If anonymity is required, use "Anonymous Author(s)" and withhold the URL in Sec. VII.
+\author{\IEEEauthorblockN{Author}
+\IEEEauthorblockA{College}}
+
+\maketitle
+
+\begin{abstract}
+Vulnerabilities and self-admitted technical debt (SATD) often occur in the same functions, so detecting both with one model is attractive. But such a model is useful only if it is cheap enough to run on every function. For the NLBSE'27 multitask tool competition, which ranks entries by F1, runtime and GFLOPs, we present a 22.9M-parameter CodeT5-small encoder compressed for this task. It combines a domain-specific 32k-token BPE vocabulary, depth pruning to 4 of 6 blocks, Taylor-guided width pruning of the feed-forward layers to a quarter of their size, and per-task decision thresholds. A padding-independent inference wrapper keeps its cost stable however the evaluator batches the input. On the validation set the model reaches a mean F1 of 0.9375 (vulnerability 0.940, SATD 0.935) with 17.7\,s runtime and 58k GFLOPs on a Tesla T4. This gives a submission score of 0.9551, against 0.730 for the CodeBERT baseline, with 46$\times$ fewer GFLOPs. Pruning the feed-forward layers cost no F1, whereas removing blocks or attention heads did. Larger encoders and knowledge distillation brought no gain, and an error analysis traces most remaining errors to noisy or context-dependent labels. Code and models are publicly available.
+\end{abstract}
+
+\section{Introduction}
+The NLBSE'27 tool competition~\cite{nlbse2027} asks for joint vulnerability and self-admitted technical debt (SATD) detection on MADE-WIC~\cite{madewic}, following the multitask setting of Russo et al.~\cite{vulsatd}. Entries are ranked by
+\begin{equation}
+S = 0.6\,\overline{F_1} + 0.2\max\!\big(\tfrac{1000-t}{1000},0\big) + 0.2\max\!\big(\tfrac{3\cdot10^6-G}{3\cdot10^6},0\big),
+\label{eq:score}
+\end{equation}
+where $\overline{F_1}$ is the mean of the two task F1s, and $t$ (seconds) and $G$ (GFLOPs) are totals over the split, measured with the PyTorch profiler as in the official notebook. One second costs $2\times10^{-4}$ and 1k GFLOPs cost $6.7\times10^{-5}$. The CodeBERT baseline~\cite{codebert} needs 2.67M GFLOPs, which leaves it 0.022 of the 0.2 available for FLOPs. Our strategy was therefore to find the best F1 we could reach and then remove compute until F1 began to fall.
+
+We contribute (i)~a 22.9M-parameter model that matches its 29.2M parent in F1 at half the compute; (ii)~a controlled comparison showing that FFN-width pruning is nearly free on this task while depth and head pruning are not; (iii)~an inference wrapper whose cost does not depend on padding; and (iv)~an error analysis and negative results suggesting that validation F1 is near a ceiling set by the labels.
+
+\section{Data and Preprocessing}
+The competition provides \num{214586} training and \num{30655} validation functions, formatted with clang-format and labelled [weakness, MAT]. A hidden test split of \num{61311} functions is used for the ranking. We hold out 10\% of \texttt{train} as a dev split (\num{21459} rows, stratified on the joint label, fixed seed). This leaves \num{193127} training rows with positive rates of 0.328 (vulnerability) and 0.0165 (MAT). All checkpoint selection, threshold tuning and configuration choices use dev only, and each model is scored once on validation. The only input is the \texttt{Function} text, with whitespace runs collapsed to a single space.
+
+\section{Approach}
+\subsection{Architecture and tokenizer}
+The backbone is the CodeT5-small encoder~\cite{codet5} ($d=512$, 6 blocks, 8 heads, FFN 2048, T5 relative position bias~\cite{t5}). On top of it we use masked mean pooling and a head Dropout--Linear(512,512)--GELU--Dropout--Linear(512,2). Each output is an independent sigmoid trained with binary cross-entropy. A single network predicts both labels, with no rules or regex post-processing.
+
+We trained a byte-level BPE tokenizer (32k vocabulary, minimum frequency 2) on our training rows and initialised its embeddings with Fast Vocabulary Transfer~\cite{fvt}. Of the new tokens, \num{13002} were copied from CodeT5's vocabulary and \num{18998} were averaged from their CodeT5 sub-pieces. The tokenizer shortens the mean dev input from 167.9 to 149.7 tokens and the share of inputs over 512 tokens from 2.0\% to 0.36\%. It was also the only change that raised F1 on the full 6-block model (Table~\ref{tab:main}).
+
+\subsection{Depth, then width}
+Upper transformer layers can often be dropped~\cite{sajjad}, so we keep the first 4 blocks and fine-tune them; we call this parent model L4. Block~0 must stay because it holds the shared relative position bias. We then prune L4 in width. For each structured group $g$, either one FFN neuron in one block or one attention head, we accumulate the first-order Taylor importance~\cite{molchanov}
+\begin{equation}
+I_g = \textstyle\sum_{b} \big(\sum_{w\in g} w\,\partial \mathcal{L}_b/\partial w\big)^2
+\end{equation}
+over 200 random training batches of 32 rows, in fp32 with dropout off. Each block keeps its top-$f$ FFN neurons, that is, rows of $W_i$ and columns of $W_o$. Every block reuses the per-head position bias, so we keep the same head set in every block, ranked by head scores summed over blocks. Head importance was uneven (shares from 0.049 to 0.223), in line with~\cite{michel,voita}. Because widths stay uniform, the pruned encoder loads as a stock \texttt{T5EncoderModel}. After pruning we train for 3 recovery epochs at half the learning rate. The submitted configuration, \fe{}, keeps FFN 512 and all 8 heads.
+
+\subsection{Training and tuning}
+We use AdamW with batch size 32 and learning rates of $10^{-4}$ for the encoder, $5\cdot10^{-4}$ for the new embeddings and $10^{-3}$ for the head. Weight decay is 0.01, with 6\% linear warm-up followed by linear decay, gradient clipping at 1.0, fp16 autocast, length-grouped batches and a maximum length of 512. L4 trains for 5 epochs (45\,min on a Colab T4) and recovery takes 3 epochs (22\,min). We evaluate on dev four times per epoch and keep the checkpoint with the best dev mean F1. For each task we pick the threshold in $\{0.02,0.04,\dots,0.98\}$ that maximises dev F1. The submitted model is trained on labels only, without distillation.
+
+\subsection{Padding-independent inference and measurement}
+Counted FLOPs depend on how the evaluator pads its input. The baseline pads every input to the maximum length, and an earlier 4-block model of ours fell from a score of 0.950 to 0.917 when re-timed that way. Our \texttt{PaddingRobust} wrapper takes the usual \texttt{(input\_ids, attention\_mask)}. Inside \texttt{forward} it left-aligns the real tokens, sorts rows by length and groups them into chunks whose lengths fall in the same 32-token bin (at most \num{32768} tokens per chunk). It trims each chunk to its longest row and scatters the logits back to input order. Outputs are unchanged: on 512-padded input the largest logit difference from the plain model is $8.6\times10^{-6}$ (fp32). Timing follows the official notebook, with batches of 600 rows, fp16 autocast, and the profiler plus 10 forward passes per batch. All models in the lower block of Table~\ref{tab:main} were timed in one run on a Kaggle Tesla T4. Profiling shows that all counted FLOPs come from linear-layer matrix multiplies. The fused attention kernel reports none, so attention cost shows up only in runtime.
+
+\section{Results}
+\begin{table}[t]
+\centering
+\caption{Validation results (\num{30655} functions, Tesla T4). GFLOPs in thousands; $\pm$ is the std over 3 recovery seeds.}
+\label{tab:main}
+\setlength{\tabcolsep}{2.4pt}
+\footnotesize
+\begin{tabular}{@{}lrcccc@{}}
+\toprule
+Model & Params & Mean F1 & $t$ (s) & GFLOPs & Score \\
+\midrule
+CodeBERT baseline~\cite{codebert} & 125M & 0.910 & 192.1 & 2667 & 0.730 \\
+UniXcoder-base$^\dagger$~\cite{unixcoder} & 126M & 0.935 & 127.3 & 1181 & 0.857 \\
+CodeT5-small, 6 blocks$^\dagger$ & 36M & 0.930 & 72.4 & 278 & 0.925 \\
+\quad + domain tokenizer$^\dagger$ & 35.5M & 0.939 & 44.2 & 174 & 0.943 \\
+\midrule
+L4 parent (seed 0) & 29.2M & 0.9378 & 21.7 & 116.6 & 0.9506 \\
+\textbf{\fe{}} & 22.9M & \textbf{0.9375}{\scriptsize$\pm$.0010} & 17.7 & 58.4 & \textbf{0.9551} \\
+\quad submitted (seed 1) & 22.9M & 0.9365 & 17.7 & 58.4 & 0.9545 \\
+\quad inputs padded to 600 & 22.9M & 0.9375 & 30.0 & 63.6 & 0.9523 \\
+\bottomrule
+\end{tabular}\\[2pt]
+\parbox{\columnwidth}{\scriptsize $^\dagger$Timed earlier with dynamic padding and no wrapper, so runtimes compare only roughly with the lower block.}
+\end{table}
+
+Table~\ref{tab:main} traces the path from the baseline. Most of the +0.225 score gain comes from efficiency: the FLOPs term rises from 0.022 to 0.196 and the runtime term from 0.162 to 0.196, while the F1 term rises by only 0.017. On seed 0, \fe{} reaches vulnerability P/R/F1 of 0.949/0.931/0.940 and MAT 0.991/0.885/0.935. The baseline reaches 0.943/0.935/0.939 and 0.978/0.802/0.881, so the MAT gain comes from recall. Padding every input to 600 tokens costs only 0.003 of score.
+
+We submit seed 1 of \fe{}, the only configuration run over three seeds (scores 0.9545--0.9556). We chose it because it has the best dev F1 (0.9354). Seed 2 has the best validation F1 (0.9385), but choosing it would mean selecting on the evaluation split. If the hidden split doubles $t$ and $G$, the expected score is 0.9476.
+
+\begin{table}[t]
+\centering
+\caption{Ablations on L4 (one seed unless noted). Compute is relative to L4 (depth rows estimated at $\approx$25\% per block).}
+\label{tab:abl}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Run & Params & Compute & Dev F1 & Val F1 \\
+\midrule
+L4 parent (3 seeds) & 29.2M & 100\% & .9331{\scriptsize$\pm$.0013} & .9368{\scriptsize$\pm$.0009} \\
+\multicolumn{5}{@{}l}{\emph{Depth}} \\
+\quad 3 blocks & 26.1M & $\approx$75\% & .9293 & .9304 \\
+\quad 2 blocks & 22.9M & $\approx$50\% & .9213 & .9194 \\
+\quad 2 blocks + ensemble KD & 22.9M & $\approx$50\% & .9230 & .9249 \\
+\multicolumn{5}{@{}l}{\emph{Width (FFN, heads)}} \\
+\quad 1024, 8 & 25.0M & 67\% & .9341 & .9374 \\
+\quad \textbf{512, 8} (\fe{}, 3 seeds) & 22.9M & 50\% & \textbf{.9349}{\scriptsize$\pm$.0008} & \textbf{.9375}{\scriptsize$\pm$.0010} \\
+\quad 1024, 4 & 22.9M & 50\% & .9310 & .9302 \\
+\quad 512, 6 & 21.9M & 42\% & .9330 & .9366 \\
+\quad 512, 4 & 20.8M & 33\% & .9276 & .9317 \\
+\quad 512, 4 + self-KD & 20.8M & 33\% & .9281 & .9336 \\
+\multicolumn{5}{@{}l}{\emph{\fe{} recovery changes}} \\
+\quad label smoothing 0.1 & 22.9M & 50\% & .9329 & .9371 \\
+\quad EMA of weights (0.999) & 22.9M & 50\% & .9352 & .9360 \\
+\quad 6 epochs instead of 3 & 22.9M & 50\% & .9358 & .9373 \\
+\quad all three & 22.9M & 50\% & .9361 & .9346 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{FFN width is cheap; depth and heads are not} (Table~\ref{tab:abl}). Dropping two blocks and cutting the FFN to a quarter both halve compute. The first costs 0.011--0.013 dev F1, all of it on vulnerability (0.945 $\to$ 0.917--0.926), while the second costs nothing. Going from 8 to 4 heads at FFN 512 costs 0.0077 dev F1 (paired bootstrap against L4, $P(\text{not better})=1.00$). Neither ensemble KD nor self-distillation from the unpruned parent recovered the loss. The 6-head and self-KD 4-head variants score 0.9557 and 0.9550 on validation. Each is a single seed, and both gaps to \fe{} are within the seed spread.
+
+\textbf{Recovery changes stay within seed noise.} If the remaining errors came from memorised label noise or run-to-run variance, label smoothing, weight averaging or longer recovery should have helped. None moved dev F1 by more than 0.0012 from the three-seed mean. The combination had the best dev F1 but the worst validation F1, about $3\sigma$ below the seed mean. Our selection script picked it automatically, by dev score from one seed, and we overrode that pick.
+
+\section{What Limits F1}
+\textbf{Capacity and input length.} Fully trained encoders from 36M to 126M parameters all stop at 0.94--0.95 vulnerability F1 (Table~\ref{tab:main}). CodeT5+ 770M alone exceeds the 3M-GFLOPs cap. Only 0.3\% of functions exceed 512 tokens. Cutting inputs to 256 tokens saved 13\% of compute but lost 0.015 F1.
+
+\textbf{Vulnerability labels.} MADE-WIC's weakness label is the OR of the Big-Vul and Devign labels and of WeakSATD, a heuristic label from CWE-derived rules~\cite{madewic}. The rules can be seen in the data: functions that call \texttt{memcpy}, \texttt{strcpy} or \texttt{sprintf}, or that contain a \texttt{switch} without \texttt{default}, are labelled vulnerable 99--100\% of the time, and the model gets all of them right. The errors are in functions with none of these signals. Seventeen validation functions appear in \texttt{train} with the opposite label, and the model gets exactly those 17 wrong. Error rates are highest on Devign projects (25\% on QEMU, 20\% on FFmpeg), whose labels independent audits found unreliable~\cite{croft,risse}. MADE-WIC also stores each function's preceding comment separately, and the competition input omits it. We suspect some labels depend on that comment but cannot verify this. A nearest-neighbour copy of training labels does much worse than the model (mean F1 0.507), so the model is not just matching near-duplicates.
+
+\textbf{MAT labels} come from the tag heuristic of Guo et al.~\cite{mat}, which marks TODO, FIXME, XXX and HACK comments as SATD. The model finds 447 of 505 validation positives at precision 0.99. None of the 58 misses has such a tag, and 38 contain no comment at all. Adding a tag regex on top of the model did not raise dev MAT F1. Every model we trained shows the same pattern: recall 0.84--0.88, precision near 0.99, and probabilities clustered at 0 and 1. This fits the broader finding that function-level labels often cannot be decided from the function alone~\cite{risse}.
+
+\textbf{Distillation and linear models.} A cross-fitted UniXcoder\,+\,CodeT5 teacher ensemble (about 5 GPU-hours) improved four students by at most $+0.0021$ F1 over labels-only twins, and none passed a paired bootstrap at $p<0.05$~\cite{hinton}. TF-IDF linear models with tag features run in under 2\,s and score 0.926, but their vulnerability F1 stops near 0.82.
+
+\section{Threats to Validity}
+Dev is used both for thresholds and for configuration choice, so dev differences of a few thousandths are optimistic. The three seeds vary only the recovery run from one parent. The score uses totals over the split, as in the baseline notebook, so a larger hidden split raises cost proportionally. Cost also depends on the T4 instance and the profiler, which does not count attention FLOPs.
+
+\section{Availability}
+Code, executed notebooks and documentation are at \url{https://github.com/JyotirmoyKonwar/MultiTask-Code-Classification} (directory \texttt{final/}). \texttt{flib.py} holds data loading, the tokenizer and FVT, the model, \texttt{PaddingRobust}, Taylor pruning, training, threshold tuning and the benchmark. \texttt{notebooks/colab\_all.ipynb} reruns the whole pipeline on one T4 and resumes after disconnects: tokenizer, L4, pruning, recovery, timing and selection. The released model is a standard \texttt{T5EncoderModel} folder plus the head weights, the tokenizer and per-task thresholds.
+
+\begin{thebibliography}{00}\footnotesize
+\bibitem{nlbse2027} M.~Mock, T.~Borsani, B.~Russo, F.~Santos, J.~Penney, P.~Valenzuela-Toledo, T.~Kehrer, and S.~Panichella, ``The NLBSE'27 tool competition and challenge,'' in \emph{Proc. 6th Int. Workshop on Natural Language-based Software Engineering (NLBSE'27)}, 2027.
+\bibitem{madewic} M.~Mock, J.~Melegati, M.~Kretschmann, N.~E.~Diaz~Ferreyra, and B.~Russo, ``MADE-WIC: Multiple annotated datasets for exploring weaknesses in code,'' in \emph{Proc. 39th IEEE/ACM ASE}, 2024, pp.~2346--2349, doi: 10.1145/3691620.3695348.
+\bibitem{vulsatd} B.~Russo, J.~Melegati, and M.~Mock, ``Leveraging multi-task learning to improve the detection of SATD and vulnerability,'' in \emph{Proc. IEEE/ACM 33rd ICPC}, 2025, pp.~1--12, doi: 10.1109/ICPC66645.2025.00017.
+\bibitem{codebert} Z.~Feng \emph{et al.}, ``CodeBERT: A pre-trained model for programming and natural languages,'' in \emph{Findings of EMNLP 2020}, pp.~1536--1547, doi: 10.18653/v1/2020.findings-emnlp.139.
+\bibitem{codet5} Y.~Wang, W.~Wang, S.~Joty, and S.~C.~H.~Hoi, ``CodeT5: Identifier-aware unified pre-trained encoder-decoder models for code understanding and generation,'' in \emph{Proc. EMNLP}, 2021, pp.~8696--8708.
+\bibitem{t5} C.~Raffel \emph{et al.}, ``Exploring the limits of transfer learning with a unified text-to-text transformer,'' \emph{J. Mach. Learn. Res.}, vol.~21, no.~140, pp.~1--67, 2020.
+\bibitem{unixcoder} D.~Guo, S.~Lu, N.~Duan, Y.~Wang, M.~Zhou, and J.~Yin, ``UniXcoder: Unified cross-modal pre-training for code representation,'' in \emph{Proc. ACL}, 2022, pp.~7212--7225.
+\bibitem{fvt} L.~Gee, A.~Zugarini, L.~Rigutini, and P.~Torroni, ``Fast vocabulary transfer for language model compression,'' in \emph{Proc. EMNLP: Industry Track}, 2022, pp.~409--416.
+\bibitem{sajjad} H.~Sajjad, F.~Dalvi, N.~Durrani, and P.~Nakov, ``On the effect of dropping layers of pre-trained transformer models,'' \emph{Computer Speech \& Language}, vol.~77, 101429, 2023.
+\bibitem{molchanov} P.~Molchanov, A.~Mallya, S.~Tyree, I.~Frosio, and J.~Kautz, ``Importance estimation for neural network pruning,'' in \emph{Proc. CVPR}, 2019, pp.~11264--11272.
+\bibitem{michel} P.~Michel, O.~Levy, and G.~Neubig, ``Are sixteen heads really better than one?'' in \emph{Proc. NeurIPS}, 2019.
+\bibitem{voita} E.~Voita, D.~Talbot, F.~Moiseev, R.~Sennrich, and I.~Titov, ``Analyzing multi-head self-attention: Specialized heads do the heavy lifting, the rest can be pruned,'' in \emph{Proc. ACL}, 2019, pp.~5797--5808.
+\bibitem{croft} R.~Croft, M.~A.~Babar, and M.~M.~Kholoosi, ``Data quality for software vulnerability datasets,'' in \emph{Proc. IEEE/ACM 45th ICSE}, 2023, doi: 10.1109/ICSE48619.2023.00022.
+\bibitem{risse} N.~Risse, J.~Liu, and M.~B\"ohme, ``Top score on the wrong exam: On benchmarking in machine learning for vulnerability detection,'' in \emph{Proc. ACM ISSTA}, 2025.
+\bibitem{mat} Z.~Guo \emph{et al.}, ``How far have we progressed in identifying self-admitted technical debts? A comprehensive empirical study,'' \emph{ACM Trans. Softw. Eng. Methodol.}, vol.~30, no.~4, 2021, doi: 10.1145/3447247.
+\bibitem{hinton} G.~Hinton, O.~Vinyals, and J.~Dean, ``Distilling the knowledge in a neural network,'' arXiv:1503.02531, 2015.
+\end{thebibliography}
+
+\end{document}
