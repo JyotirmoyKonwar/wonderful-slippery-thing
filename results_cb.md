@@ -86,26 +86,23 @@ Run on Kaggle (2× T4, one job per GPU via `run_many`); f9 timed all 13 dev-sele
 
 ### Results (dev-selected runs, sorted by dev F1)
 
-| Run | **Dev F1** | Public F1 | Runtime (s) | **Score** | Score (max pad) | Score (hidden 2×) | P(not better) |
-|---|---|---|---|---|---|---|---|
-| f512_h8_ls10_ema_e6 | **0.9361** | 0.9346 | 17.6 | 0.9533 | 0.9505 | 0.9459 | 0.065 |
-| f512_h8_e6 | 0.9358 | 0.9373 | 18.0 | 0.9549 | 0.9521 | 0.9474 | 0.11 |
-| f512_h8, seed 1 | 0.9354 | 0.9365 | 17.7 | 0.9545 | 0.9517 | 0.9470 | 0.15 |
-| f512_h8, seed 0 | 0.9353 | 0.9376 | 17.8 | 0.9551 | 0.9523 | 0.9477 | 0.13 |
-| f512_h8_ema | 0.9352 | 0.9360 | 17.6 | 0.9542 | 0.9514 | 0.9468 | 0.17 |
-| f512_h8, seed 2 | 0.9339 | 0.9385 | 17.8 | 0.9556 | 0.9528 | 0.9482 | 0.29 |
-| f512_h8_ls10 | 0.9329 | 0.9371 | 17.8 | 0.9548 | 0.9519 | 0.9474 | 0.52 |
+| Run | **Dev F1** | Public F1 | Runtime (s) | GFLOPs | **Score** | Score (max pad) | Score (hidden 2×) | P(not better) | Train (min) |
+|---|---|---|---|---|---|---|---|---|---|
+| f512_h8_ls10_ema_e6 | **0.9361** | 0.9346 | 17.6 | 58,354 | 0.9533 | 0.9505 | 0.9459 | 0.065 | ~49 |
+| f512_h8_e6 | 0.9358 | 0.9373 | 18.0 | 58,354 | 0.9549 | 0.9521 | 0.9474 | 0.11 | ~46 |
+| f512_h8, seed 1 | 0.9354 | 0.9365 | 17.7 | 58,354 | 0.9545 | 0.9517 | 0.9470 | 0.15 | ~26 |
+| f512_h8, seed 0 (round 1) | 0.9353 | 0.9376 | 17.8 | 58,354 | 0.9551 | 0.9523 | 0.9477 | 0.13 | 21.8 (Colab T4) |
+| f512_h8_ema | 0.9352 | 0.9360 | 17.6 | 58,354 | 0.9542 | 0.9514 | 0.9468 | 0.17 | ~27 |
+| f512_h8, seed 2 | 0.9339 | **0.9385** | 17.8 | 58,354 | **0.9556** | **0.9528** | **0.9482** | 0.29 | ~26 |
+| f512_h8_ls10 | 0.9329 | 0.9371 | 17.8 | 58,354 | 0.9548 | 0.9519 | 0.9474 | 0.52 | ~25 |
+| *f512_h8_full* † | — | *0.9393* | 17.8\* | 58,354 | ~0.957\* | — | — | — | ≤60 |
+| *f512_h8_ls10_ema_e6_full* † | — | *0.9409* | 17.8\* | 58,354 | ~0.958\* | — | — | — | ≤55 |
 
-All rows: 22.9M params, 58,354 GFLOPs. P(not better) is against the S3 incumbent.
+All rows: 22.9M params. P(not better) is the paired dev bootstrap against the S3 incumbent. Runtime and GFLOPs are the round-2 f9 timing on one Kaggle T4 (sorted path).
 
-**Full-train runs** (all of train; checkpoint and thresholds tuned on public, so not comparable with the rows above):
-
-| Run | Public F1 (tuned on public) |
-|---|---|
-| f512_h8_ls10_ema_e6_full | 0.9409 |
-| f512_h8_full | 0.9393 |
-
-Same architecture as f512_h8, so the same runtime and GFLOPs. At those F1 values the score would be about 0.957–0.958, but the public split picked their checkpoints and thresholds, so their public F1 is optimistic.
+- **Train (min):** round-2 jobs ran two at a time (one per T4), so times are worked out from each job's start and finish timestamps and are approximate. Seed 0 was trained in round 1 on a Colab T4 (logged). The full-train runs are upper bounds: only f9's start is logged after them.
+- **†** Full-train runs: all of train, checkpoint and thresholds tuned on the public split, so their public F1 is optimistic and not comparable with the dev-selected rows. Not part of f9's choice.
+- **\*** Not timed; same architecture as f512_h8, so runtime and GFLOPs are taken from it and the score is estimated from that.
 
 ### What round 2 says
 
