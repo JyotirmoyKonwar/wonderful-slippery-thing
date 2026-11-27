@@ -9,6 +9,9 @@
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{flushend}
 \usepackage[hidelinks]{hyperref}
 
 % ---------------------------------------------------------------------------
@@ -25,29 +28,38 @@
 
 \begin{document}
 
-\title{Prune, Pack, Classify: A 23M-Parameter CodeT5 Encoder for Joint Vulnerability and SATD Detection}
+% \title{Prune, Pack, Classify: A 23M-Parameter CodeT5 Encoder for Joint Vulnerability and SATD Detection}
+
+\title{Efficient by Design: Structured Compression for Multitask Code Classification}
 
 \ifanon
 \author{\IEEEauthorblockN{Anonymous Author(s)}}
 \else
-\author{\IEEEauthorblockN{Jyotirmoy Konwar}
-\IEEEauthorblockA{\textit{Affiliation} \\ City, Country \\ email}}
+\author{
+    \IEEEauthorblockN{Dr. Pallabi Saikia}
+    \IEEEauthorblockA{\textit{Rajiv Gandhi Institute of}\\
+    \textit{Petroleum Technology}\\
+    psaikia@rgipt.ac.in}
+        \and    
+    \IEEEauthorblockN{Jyotirmoy Konwar}
+    \IEEEauthorblockA{\textit{Rajiv Gandhi Institute of}\\
+    \textit{Petroleum Technology}\\
+    22cs2016@rgipt.ac.in}
+        \and
+    \IEEEauthorblockN{Harsh Mishra}
+    \IEEEauthorblockA{\textit{Rajiv Gandhi Institute of}\\
+    \textit{Petroleum Technology}\\    23mc30XX@rgipt.ac.in}
+        \and
+    \IEEEauthorblockN{Chinmay XXXX}
+    \IEEEauthorblockA{\textit{Rajiv Gandhi Institute of}\\
+    \textit{Petroleum Technology}\\    23cd30XX@rgipt.ac.in}
+}
 \fi
 
 \maketitle
 
 \begin{abstract}
-We describe our entry to the NLBSE'27 multitask code classification competition, where one model must
-flag, for each C/C++ function, whether it is vulnerable and whether it carries a self-admitted technical debt
-(SATD) annotation, and is ranked by $0.6\times$ mean F1 plus $0.2$ each for runtime and GFLOPs. Because the
-efficiency terms are worth as much as the F1 term, we start from a small pre-trained model and make it cheaper
-in three steps: (i)~we keep the first four of CodeT5-small's six encoder blocks and replace its tokenizer with a
-32k BPE vocabulary trained on the training functions, initialised by fast vocabulary transfer; (ii)~we prune
-every feed-forward layer from 2,048 to 512 neurons by first-order Taylor importance and recover with three
-epochs of fine-tuning; (iii)~we run inference through a padding-free forward pass whose cost does not depend
-on how the caller pads the batch. The final 22.9M-parameter model reaches a mean F1 of 0.939
-(vulnerability 0.943, SATD 0.935) on the public validation split, runs in 23.9\,s and 66,920 GFLOPs on a
-Tesla T4, and scores 0.954, against 0.730 for the CodeBERT baseline.
+The NLBSE'27 Multitask Code Classification Tool Competition rewards accuracy and efficiency when jointly detecting vulnerabilities and self-admitted technical debt (SATD) in C/C++ functions. We trim CodeT5-small to four encoder blocks, adapt its tokenizer to C/C++, and prune each feed-forward network from 2,048 to 512 neurons. Our \texttt{PackedT5} inference path skips padded tokens in all linear layers. On 30,655 public validation functions, the resulting 22.9M-parameter model achieves 0.939 mean F1 in 23.9\,s and 66,920 GFLOPs on a Tesla T4 with length-sorted batches. Under the organisers' fixed-padding setup, it scores 0.953 versus 0.730 for CodeBERT.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -55,112 +67,101 @@ vulnerability detection, self-admitted technical debt, multitask learning, model
 \end{IEEEkeywords}
 
 \section{Introduction}
-The NLBSE'27 tool competition~\cite{nlbse2027} asks for a \emph{single} model that takes a source function
-and predicts two binary labels: whether the function contains a weakness or vulnerability, and whether it is
-positive for the MAT annotation, i.e., a self-admitted technical debt (SATD) comment such as
-\texttt{// FIXME}~\cite{potdar2014satd}. The data come from MADE-WIC~\cite{MockEtAl2024MadeWIC}, which
-combines OSPR, Big-Vul~\cite{fan2020bigvul} and Devign~\cite{zhou2019devign}, and the setting follows the
-multitask formulation of Russo et al.~\cite{RussoEtAl2025VulSATD}. Submissions are ranked by
+The NLBSE'27 competition~\cite{nlbse2027} asks a single model to predict two binary labels from a formatted C/C++ function: whether it contains a weakness or vulnerability, and whether it carries the \texttt{MAT} annotation for SATD (e.g., a comment such as \texttt{// FIXME}). The competition score is
 \begin{equation}
 \label{eq:score}
 S = 0.6\,\overline{F_1} + 0.2\,\max\!\Big(\tfrac{1000 - t}{1000},0\Big) + 0.2\,\max\!\Big(\tfrac{3\cdot10^{6} - G}{3\cdot10^{6}},0\Big),
 \end{equation}
-where $\overline{F_1}$ is the mean of the two task F1 scores, $t$ the inference runtime in seconds and $G$ the
-GFLOPs counted by the PyTorch profiler over the evaluation split. The CodeBERT baseline~\cite{feng2020codebert}
-reaches $\overline{F_1}=0.910$ but spends 2.67M GFLOPs, so its FLOPs term is almost zero and $S=0.730$.
+where $\overline{F_1}$ averages the two task F1 scores, $t$ is mean runtime in seconds, and $G$ is mean GFLOPs measured by the PyTorch profiler.
 
-Equation~\eqref{eq:score} sets an exchange rate: 0.01 of mean F1 is worth the same as 30\,s of runtime or 90k
-GFLOPs. Our early experiments (Table~\ref{tab:explore}) showed that F1 differences between competent code models
-are small (0.91--0.94), while their compute differs by two orders of magnitude. We therefore treat the task as a
-compression problem: find the cheapest encoder that keeps the F1 of a fine-tuned code model. Our contributions
-are (1)~a recipe that combines layer truncation, a domain tokenizer, and structured width pruning of
-CodeT5-small~\cite{wang2021codet5}; (2)~an exact, padding-free inference path that makes the measured cost
-independent of the evaluator's batching; and (3)~a reproducible, open-source pipeline with a measured comparison
-of more than a dozen model variants under the competition's scoring.
+We study how to reduce inference cost without sacrificing F1. Our approach combines encoder compression with an inference path that avoids unnecessary padding computation. We compare pruning width, depth, and attention heads, and measure how much input padding affects the resulting score.
+
+\section{Related Work}
+\textbf{Joint vulnerability and SATD detection.} Potdar and Shihab~\cite{potdar2014satd} studied technical debt that developers acknowledge in comments. The competition draws on MADE-WIC~\cite{MockEtAl2024MadeWIC}, which combines OSPR, Big-Vul~\cite{fan2020bigvul}, and Devign~\cite{zhou2019devign} with annotations for both tasks. Using CodeBERT~\cite{feng2020codebert}, Russo et al.~\cite{RussoEtAl2025VulSATD} found no significant difference between joint and separate training. We retain their joint prediction setup and instead investigate inference efficiency.
+
+\textbf{Compression and sequence packing.} We apply fast vocabulary transfer~\cite{gee2022fvt} to shorten C/C++ inputs to CodeT5~\cite{wang2021codet5} and use Taylor importance~\cite{molchanov2019importance} to prune its feed-forward layers. Michel et al.~\cite{michel2019sixteen} found that attention heads vary in importance; our ablations compare head pruning with width and depth pruning. Krell et al.~\cite{krell2022packing} pack independent sequences together and use attention masks to keep them separate. \texttt{PackedT5} instead packs tokens for linear layers and batches attention in length bins to preserve T5's relative position bias without mixing sequences.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  node distance=3.5mm and 3.5mm,
+  box/.style={draw=black!75, rounded corners=2pt, align=center, inner sep=3pt, minimum height=8.5mm, fill=white},
+  stage/.style={draw=black!35, dashed, rounded corners=3pt, inner sep=4pt},
+  arr/.style={-{Stealth[length=2mm]}, semithick, draw=black!80}
+]
+  % Stage 1 nodes
+  \node[box, fill=blue!5] (raw) {Raw C/C++\\[-1pt]\texttt{Function}};
+  \node[box, fill=blue!5, right=of raw] (tok) {Whitespace Norm.\\[-1pt]32k Domain BPE (FVT)};
+  \node[box, fill=blue!8, right=of tok] (s1) {CodeT5-small L4\\[-1pt]\scriptsize $d\!=\!512$, FFN $2048$, 8H};
+  % Stage 2 nodes
+  \node[box, fill=orange!10, right=5.5mm of s1] (prune) {Taylor FFN Pruning\\[-1pt]\scriptsize $2048\!\to\!512$ (keep 8H)};
+  \node[box, fill=orange!10, right=of prune] (rec) {3-Epoch Recovery\\[-1pt]\scriptsize $\tfrac{1}{2}$ LR + Dev $\tau\!=\!0.80$};
+  % Stage 3 nodes
+  \node[box, fill=green!10, right=5.5mm of rec] (pack) {\texttt{PackedT5} Forward\\[-1pt]\scriptsize Packed Linear + 32-tok Bins};
+  \node[box, fill=green!12, right=of pack] (out) {Pool + MLP\\[-1pt]\scriptsize \texttt{[Vuln, SATD]}};
+
+  % Arrows
+  \draw[arr] (raw) -- (tok);
+  \draw[arr] (tok) -- (s1);
+  \draw[arr] (s1) -- (prune);
+  \draw[arr] (prune) -- (rec);
+  \draw[arr] (rec) -- (pack);
+  \draw[arr] (pack) -- (out);
+
+  % Stage boxes
+  \begin{scope}[on background layer]
+    \node[stage, fill=blue!2, fit=(raw)(tok)(s1), label={[font=\scriptsize\bfseries, yshift=-1pt]above:Stage 1: Truncation \& Domain Tokenizer (29.2M)}] {};
+    \node[stage, fill=orange!3, fit=(prune)(rec), label={[font=\scriptsize\bfseries, yshift=-1pt]above:Stage 2: Structured Pruning (22.9M)}] {};
+    \node[stage, fill=green!3, fit=(pack)(out), label={[font=\scriptsize\bfseries, yshift=-1pt]above:Stage 3: Packed Inference}] {};
+  \end{scope}
+\end{tikzpicture}%
+}
+\caption{Training, pruning, and packed inference. Numbers in stage labels are parameter counts after training and after pruning.}
+\label{fig:pipeline}
+\end{figure*}
 
 \section{Approach}
+Figure~\ref{fig:pipeline} shows the training and inference pipeline.
 
-\subsection{Data and pre-processing}
-We use only the competition's \texttt{train} split (214,586 functions). A stratified 10\% of it
-(21,459 functions; 7,038 vulnerable, 354 SATD-positive) is held out as a \emph{dev} set for checkpoint
-selection, threshold tuning and every model choice; the remaining 193,127 functions are used for training.
-The public \texttt{test} split (30,655 functions), which the organisers call the validation set, is never
-used for training or selection and is scored once per model. The input is the raw \texttt{Function} text,
-comments included, since the SATD label depends on them; we use no external data, hand-written rules or
-post-processing, so one neural model produces both predictions.
+\subsection{Data and Pre-processing}
+We hold out 10\% of the public \texttt{train} split for development (21,459 functions), stratifying on the two labels jointly. Of these, 7,038 (32.8\%) are vulnerable and 354 (1.65\%) are SATD-positive. We use the remaining 193,127 functions for tokenizer fitting and training, and the dev set for model and threshold selection. The organisers' public \texttt{test} split (30,655 functions) serves as validation and is scored once per candidate.
 
-The only pre-processing is whitespace normalisation (runs of whitespace collapsed to one space), which we
-build into the tokenizer itself so that raw and normalised text give identical token ids. Functions longer
-than 512 tokens are cut to their first 511 tokens plus the end-of-sequence token.
+The submitted model uses only the \texttt{Function} column, including comments, with no external labelled data or rule-based post-processing. The tokenizer collapses whitespace runs and trims leading and trailing spaces. For sequences longer than 512 tokens, we keep the first 511 and append \texttt{</s>}.
 
-\subsection{Model}
-\textbf{Encoder.} We start from the encoder of CodeT5-small~\cite{wang2021codet5}, a T5~\cite{raffel2020t5}
-model with six blocks, $d=512$, eight heads and a 2,048-neuron feed-forward network (FFN), and keep only its
-first four blocks (block~0 holds T5's shared relative position bias, so the first blocks are kept).
+\subsection{Model Architecture}
+\textbf{Encoder.} We retain the first four of CodeT5-small's six encoder blocks, including the first block's shared T5 relative position bias~\cite{raffel2020t5}. Each block has hidden size $d=512$, eight attention heads, and a 2,048-unit ReLU feed-forward network (FFN).
 
-\textbf{Domain tokenizer.} CodeT5's general vocabulary splits formatted C code into many short pieces. We train
-a 32k byte-level BPE vocabulary~\cite{sennrich2016bpe} (minimum frequency 2) on the training functions only
-and initialise its embeddings by fast vocabulary transfer (FVT)~\cite{gee2022fvt}: 13,002 tokens that exist in
-CodeT5's vocabulary copy their embedding, and the other 18,998 take the mean of the embeddings of their CodeT5
-sub-tokens. This shortens the average dev input from 167.9 to 149.7 tokens (-10.8\%) and the share of
-inputs above 512 tokens from 2.0\% to 0.3\%, at no cost in F1 (Table~\ref{tab:explore}).
+\textbf{Tokenizer.} We fit a 32,000-token tokenizer using byte pair encoding (BPE) over bytes~\cite{sennrich2016bpe}, with minimum frequency two. We retain CodeT5's special-token IDs 0--4 and sequence template. Fast vocabulary transfer (FVT) copies the embeddings of 13,002 shared tokens and initialises each new token with the mean of its CodeT5 subtoken embeddings. On dev, the mean input length falls from 167.9 to 149.7 tokens, and the share exceeding 512 tokens falls from 2.0\% to 0.3\%.
 
-\textbf{Head.} Token states are mean-pooled over the attention mask and passed to a two-layer MLP
-(Linear $d\!\to\!d$, GELU, dropout 0.1, Linear $d\!\to\!2$) that outputs one logit per task.
+\textbf{Classification head.} Masked mean pooling feeds a two-layer MLP ($d\!\to\!d\!\to\!2$, GELU, dropout 0.1 before each projection) that outputs vulnerability and SATD logits, in that order. The final model has 16.4M embedding parameters and 6.5M encoder and head parameters.
 
-\subsection{Training}
-\textbf{Stage 1.} The four-block model is fine-tuned for five epochs with a multi-label binary cross-entropy
-loss, AdamW with three learning-rate groups (encoder $10^{-4}$, head $10^{-3}$, embeddings
-$5\cdot10^{-4}$; weight decay 0.01 except for the embeddings), 6\% linear warm-up then linear decay, batch
-size 32 with length-grouped batches, gradient clipping at 1.0 and fp16 mixed precision. The model is evaluated
-on dev four times per epoch, and the checkpoint with the best dev mean F1 is kept.
+\subsection{Training and Structured Pruning}
+\textbf{Fine-tuning.} We train for five epochs with unweighted binary cross-entropy and AdamW (learning rates: encoder $10^{-4}$, head $10^{-3}$, embeddings $5\cdot10^{-4}$; weight decay 0.01 except on embeddings). We use 6\% linear warm-up and linear decay, length-grouped batches of 32, gradient norm clipping at 1.0, and fp16 mixed precision. We evaluate four times per epoch and select the checkpoint with the highest dev mean F1.
 
-\textbf{Stage 2: structured width pruning.} Profiling the stage-1 model shows that the linear layers account for
-almost all counted FLOPs, two thirds of them in the FFNs. We score every FFN neuron $j$ of block $l$ and every
-attention head with the first-order Taylor criterion~\cite{molchanov2019importance},
-$I_g=\big(\sum_{w\in g} w\,\partial\mathcal{L}/\partial w\big)^2$, accumulated over 200 random training batches.
-We then keep the 512 most important neurons in each FFN (2,048$\to$512), so widths stay uniform and the
-result is a standard T5 encoder. Heads are scored too, but the same head set must be kept in every block
-because all blocks share block~0's relative position bias, and head importance is concentrated: one head holds
-56--68\% of it. Before recovery (on 1,500 dev functions), pruning to four heads lowers vulnerability F1 by about 0.16,
-against 0.016 for pruning the FFN to 512, consistent with the observation that a few heads matter most~\cite{michel2019sixteen}.
-We therefore keep all eight heads. The pruned model is fine-tuned for three more epochs at half the stage-1
-learning rates, which takes 22.5 minutes on a T4.
+\textbf{Pruning and recovery.} FFNs account for roughly two-thirds of counted FLOPs before pruning. We rank each unit (its input weight row and output weight column) by first-order Taylor importance, $I_g=\sum_b\big(\sum_{w\in g}w\,\partial\mathcal{L}_b/\partial w\big)^2$, over 200 random batches of 32 in fp32 with dropout disabled. We keep the 512 highest-ranked units per block. For the head-pruning ablation, we also rank heads by Taylor importance and prune the same head indices in each block; the final model keeps all eight heads. We fine-tune the pruned model for three epochs at half the initial learning rates. Initial and recovery training take 35 and 22.5\,min on a T4.
 
-\textbf{Thresholds.} The decision threshold of each task is tuned on dev to maximise F1; both end at 0.8 and
-are folded into the exported model as a logit offset.
+\textbf{Threshold calibration.} We maximise each task's dev F1 over thresholds from 0.02 to 0.98 in steps of 0.01. Both select $\tau=0.80$. Subtracting $\log\big(\tau/(1-\tau)\big)$ from the logits lets the evaluator apply its usual 0.5 probability cutoff.
 
-\subsection{Padding-free inference}
-Under the official notebook every input is padded to the longest sequence, and the profiler counts the
-multiplications on padding tokens. To make the cost depend only on the real tokens, our exported model wraps the
-encoder in a \emph{packed} forward pass. Inside \texttt{forward} it removes padding, sorts the rows by length,
-runs every linear layer (fused $q/k/v$, output projection, FFN) once on the packed matrix of real tokens, and
-pads only inside attention, per 32-token length bin, through scaled dot-product attention with T5's relative
-position bias. The logits are scattered back to the input order. It uses the trained weights unchanged; the
-logits match the plain model to $5\cdot10^{-6}$ in fp32 and $\le0.016$ under fp16 autocast, for right-padded,
-left-padded and over-long inputs. Without it, the same model loses 0.016 of score when the caller pads every
-input to 512 tokens (Table~\ref{tab:main}).
+\subsection{Packed Inference}
+To avoid redundant work on inputs padded to 512 tokens, \texttt{PackedT5} removes padding, applies the truncation rule, sorts sequences by length, and runs the encoder's linear projections on non-padding tokens. Only self-attention reintroduces padding, within 32-token length bins. The model preserves T5's unscaled dot product and shared relative position bias, then restores input order after pooling. With unchanged weights, the logits differ from those of the standard encoder by at most $5\cdot10^{-6}$ in fp32 and 0.016 under fp16 autocast across right-padded, left-padded, and overlength inputs.
 
-\section{Evaluation}
+\section{Experimental Evaluation}
 
-\textbf{Setup.} All numbers in Table~\ref{tab:main} were measured on a Tesla T4 (Google Colab) with the
-organisers' protocol: fp16 autocast, batches of 600, ten repetitions with the profiler inside the timed region,
-runtime and GFLOPs averaged over repetitions. Tokenisation happens before the timed region, as in the official
-notebook. We report two batching modes: length-sorted batches, and every input padded to 512 in input order
-(the official notebook). Each configuration was trained once (seed 0); two extra seeds of the unpruned
-four-block model differ by 0.0025 dev F1, which we use as the noise level when choosing between models.
+\subsection{Experimental Setup}
+We use the official evaluation loop on a Colab Tesla T4: fp16 autocast, batches of 600, and ten repetitions with the PyTorch profiler inside the timed region. We average runtime and GFLOPs across repetitions and exclude tokenisation from timing. We report scores for length-sorted batches ($S$) and for the official setup: inputs padded to 512 tokens in dataset order ($S_{512}$).
 
 \begin{table}[t]
 \centering
-\caption{Final candidates on the public validation split (30,655 functions), Tesla T4, organisers' timing protocol.
-F$_1$ is the mean of vulnerability (V) and SATD (S) F1. $S_{512}$: every input padded to 512 tokens.}
+\caption{Public validation results. V and D denote vulnerability and SATD F1. Runtime and GFLOPs use length-sorted batches where available; otherwise they use fixed padding.}
 \label{tab:main}
 \setlength{\tabcolsep}{1.9pt}\footnotesize
 \begin{tabular}{@{}lrcccrrcc@{}}
 \toprule
-Model & Par. & F$_1$ & V & S & $t$ (s) & GFLOPs & $S$ & $S_{512}$ \\
+Model & Par. & $\overline{F_1}$ & V & D & $t$ (s) & GFLOPs & $S$ & $S_{512}$ \\
 \midrule
-\textbf{L4, FFN 512, 8 heads} & 22.9M & \textbf{.939} & .943 & .935 & 23.9 & 66,920 & \textbf{.954} & \textbf{.953} \\
+\textbf{L4, FFN 512, 8 heads} & 22.9M & \textbf{.939} & \textbf{.943} & \textbf{.935} & 23.9 & 66,920 & \textbf{.954} & \textbf{.953} \\
 L4, FFN 512, 4 heads & 20.8M & .927 & .926 & .929 & 15.5 & 43,113 & .950 & .949 \\
 L4 (stage 1, unpruned) & 29.2M & .937 & .941 & .933 & 26.9 & 124,667 & .948 & .947 \\
 L2 (from stage 1) & 22.9M & .925 & .920 & .930 & 14.2 & 62,343 & .948 & .947 \\
@@ -171,29 +172,20 @@ CodeBERT baseline & 125M & .910 & .939 & .881 & 192.1 & 2,666,510 & -- & .730 \\
 \end{tabular}
 \end{table}
 
-\textbf{Main result.} The pruned four-block model (first row of Table~\ref{tab:main}) is our submission. It
-improves on the CodeBERT baseline in mean F1 (+0.029, mostly from SATD: +0.054) while using 8$\times$ less
-runtime and 40$\times$ fewer GFLOPs, for $S=0.954$ (+0.224). With every input padded to 512 it still scores
-0.953, so the result does not depend on our batching. The hidden test split is twice the size of the public
-one; if runtime and GFLOPs double with it, the expected score is 0.945.
+\subsection{Main Results}
+The final model improves mean F1 over CodeBERT by 0.029, mostly through a 0.054 gain on SATD (Table~\ref{tab:main}). Its length-sorted run uses roughly one-eighth of the baseline runtime and one-fortieth of its GFLOPs. The compute term in Eq.~\eqref{eq:score} accounts for about three quarters of the corresponding score gain. For the two-block model, an otherwise matched comparison under fixed padding shows that packing improves $S_{512}$ from 0.932 to 0.947 without changing the reported F1.
 
-\textbf{Width beats depth.} Pruning the FFNs of all four blocks gives a model of the same size as the two-block
-model and only 7\% more GFLOPs, but 0.012 higher dev F1 (paired bootstrap on dev, $p<0.001$) and 0.014 higher
-validation F1; it even slightly exceeds the unpruned model it was cut from. Removing blocks hurts vulnerability F1 (dev
-0.945 at four blocks, 0.936 at three, 0.917--0.926 at two), whereas SATD F1 is flat across depths. Pruning heads
-as well (8$\to$4) saves another 36\% of GFLOPs but loses 0.012 F1, which leaves the score within noise on dev, so
-we keep eight heads.
+\subsection{Pruning Trade-offs}
+Width pruning cuts GFLOPs by 46\% relative to the unpruned four-block encoder. At the same parameter count as the two-block model, it costs 7\% more GFLOPs but improves mean F1 by 0.012 on dev (paired bootstrap, $p<0.001$) and 0.014 on validation. Vulnerability F1 drops more than SATD F1 as blocks are removed. Pruning to four attention heads saves a further 36\% of GFLOPs but costs 0.012 mean F1, lowering the overall score.
 
 \begin{table}[t]
 \centering
-\caption{Exploration phase (validation split, T4). Runtimes use dynamic padding and the earlier, less uniform
-timing protocols, so they are indicative. The 770M model exceeds the 3M GFLOPs cap. $^\dagger$TF-IDF over code tokens and
-comment words plus a TODO-tag feature, run on CPU; featurisation is outside the timed region.}
+\caption{Exploratory validation results on a Tesla T4. Timings are indicative (earlier protocols with dynamic padding). $^\dagger$CPU TF-IDF uses code tokens, comment words, and a TODO-tag feature; timing excludes featurisation.}
 \label{tab:explore}
 \setlength{\tabcolsep}{2.6pt}\footnotesize
 \begin{tabular}{@{}lrcrrc@{}}
 \toprule
-Model & Params & F$_1$ & $t$ (s) & GFLOPs & $S$ \\
+Model & Params & $\overline{F_1}$ & $t$ (s) & GFLOPs & $S$ \\
 \midrule
 CodeT5-small L4, dom.\ tok.\ (stage 1) & 29.2M & .937 & 26.2 & 0.12M & .949 \\
 CodeT5-small, 6 blocks, dom.\ tok. & 35.5M & .939 & 44.2 & 0.17M & .943 \\
@@ -205,45 +197,24 @@ CodeT5+ 770M, full FT~\cite{wang2023codet5p} & 336M & .916 & 398.4 & 3.57M & .67
 \end{tabular}
 \end{table}
 
-\textbf{What did not help.} Table~\ref{tab:explore} summarises the exploration. Larger encoders do not buy F1:
-UniXcoder~\cite{guo2022unixcoder} is the best of the larger models at 0.935, and CodeT5+ 770M (full
-fine-tuning or LoRA, on a 60k subsample) stays at 0.911--0.916 while exceeding the FLOPs cap, which bounds its
-score at 0.72 even with perfect F1. A QLoRA-tuned Qwen2.5-Coder-7B~\cite{hui2024qwen25coder}, trained on 8k
-functions with 256-token inputs because of our compute budget, reached only 0.744 mean F1 on a 6k subset. At the
-other extreme, a sparse linear model over TF-IDF features costs almost nothing and scores 0.926, but its
-vulnerability F1 is only 0.82: the weakness labels depend on context that bag-of-token features miss. Knowledge distillation~\cite{hinton2015kd} from an ensemble of UniXcoder, CodeT5-small and a
-lexical model gave the four-block student +0.002 F1 (paired bootstrap $p=0.095$) and needs a multi-hour teacher
-pipeline, so the submission is trained on labels only; self-distillation of the pruned model from the
-unpruned one did not help either ($-0.003$). Five recovery epochs instead of three, a wider FFN (768), and
-retraining on train plus dev all scored 0.002--0.003 lower on validation.
+\subsection{Other Models and Ablations}
+Larger encoders do not improve mean F1 over the final model (Table~\ref{tab:explore}), and CodeT5+ exceeds the 3M GFLOPs cap. A QLoRA-tuned Qwen2.5-Coder-7B~\cite{hui2024qwen25coder}, trained on 8,000 functions truncated to 256 tokens, reached 0.744 mean F1 on a 6,000-function subset. The lightweight TF-IDF classifier was competitive on score but reached only 0.82 vulnerability F1.
 
-\textbf{Error analysis.} SATD errors are almost all false negatives (precision $\approx$0.99): 43 of the 505
-SATD-positive validation functions contain no comment at all, since the annotation can come from a comment above
-the function, outside the \texttt{Function} text. No model that only sees \texttt{Function} can recover them, which caps SATD recall at 0.915
-and SATD F1 at about 0.956. For the stage-1 model, about half (54\%) of the dev vulnerability errors are on OSPR functions,
-whose labels are nearly a deterministic function of the code (near-duplicate functions agree on the label
-99.8\% of the time), so a more capable model could still gain there. The other errors are on Big-Vul and Devign,
-whose commit-based labels are noisier: near-duplicate functions there disagree 26\% of the time.
+Ensemble distillation~\cite{hinton2015kd} added 0.002 F1 (paired bootstrap, $p=0.095$) at the cost of a multi-hour teacher pipeline. Self-distillation, wider FFNs (768 units), longer recovery (five epochs), and retraining on \texttt{train+dev} each lost 0.002--0.003 F1. A 256-token limit saved 13\% of compute but lost 0.015 F1. Adding \texttt{TODO}/\texttt{FIXME} matches to SATD predictions did not improve dev F1.
 
-\textbf{Threats to validity.} Every configuration was trained with one seed, and dev was used for several
-decisions, so dev differences of a few thousandths are optimistic; we only switched models when the gain
-exceeded seed noise. The profiler is the official FLOPs metric; our hand count of linear layers plus attention
-(66,743 GFLOPs) agrees with it within 0.3\%. Runtime on the organisers' machine may differ from Colab's T4.
+\subsection{Error Analysis and Threats to Validity}
+\textbf{Error analysis.} Most SATD errors are false negatives (precision $\approx$0.99). Of 505 SATD-positive validation functions, 43 contain no comments; annotations can come from text outside the input field. Missing all 43 would limit recall to 0.915 even if the remaining positives were detected. OSPR accounts for 54\% of vulnerability errors on dev before pruning. Near-duplicate OSPR functions agree on labels 99.8\% of the time, whereas near-duplicates in Big-Vul and Devign disagree 26\% of the time.
+
+\textbf{Threats to validity.} Candidate comparisons use seed 0, and repeated dev selection can inflate apparent gains. Across three seeds, the unpruned model's dev F1 spans 0.0025 (standard deviation 0.0014 on dev and 0.0002 on validation). An end-to-end rerun reproduced its validation F1 within 0.0004. An analytic FLOP count agrees with the profiler within 0.3\%, but runtime depends on hardware and profiler overhead.
 
 \section{Conclusion}
-Under a score that weights efficiency as much as accuracy, a small code model that is truncated, given a
-domain vocabulary, width-pruned and run without padding beats both the baseline and every larger model we
-tried: 0.939 mean F1 at 23.9\,s and 66,920 GFLOPs, a score of 0.954. FFN neurons in CodeT5 are highly redundant,
-whereas attention heads and depth are not, so width pruning is the cheaper way to shrink the model.
+For this benchmark, narrowing the feed-forward layers is a better trade-off than removing blocks or attention heads. Packing then cuts the cost of fixed-padding evaluation without retraining. Together, these changes show that a compact encoder can improve both F1 and inference efficiency over the competition baseline.
 
 \section*{Data Availability}
-The code for the full pipeline (tokenizer training, both training stages, pruning, threshold tuning, the
-packed inference wrapper, and the official evaluation loop), the exported final model, and instructions to
-reproduce every number in this paper are available at \codeurl. We use only the public competition data.
+The code, exported weights, and reproduction instructions are available at \codeurl.
 
 \section*{Acknowledgment}
-Generative AI (Claude, Anthropic) was used to help write the text of this paper and parts of the experiment
-code; the authors checked all content, numbers and references.
+Generative AI (Claude, Anthropic) assisted with drafting the paper text and portions of the experiment code; the authors verified all content, results, and references.
 
 \bibliographystyle{IEEEtran}
 \bibliography{refs}
