@@ -1,0 +1,192 @@
+== L4_pretrained_s0 ==  (2026-11-25 21:47)
+Tesla T4 14.6 GiB
+device cuda | amp torch.float16 | torch 2.14.1+cu130
+train=193127 dev=21459 validation(test)=30655 | positive rate (train) [0.3279 0.0165]
+tokenised in 65s | dev mean 149.7 tokens, 0.36% truncated
+FVT: 13002 copied, 18998 averaged from sub-pieces, 0 fallback
+model: 4 blocks, 29.2M params (embedding 16.4M)
+6036 steps/epoch, 30180 total steps, eval every 1509, KD=off
+step 200/30180 ep 1 loss 0.2867 0.078s/step eta 39min
+step 400/30180 ep 1 loss 0.3198 0.077s/step eta 38min
+step 600/30180 ep 1 loss 0.2305 0.076s/step eta 37min
+step 800/30180 ep 1 loss 0.0599 0.076s/step eta 37min
+step 1000/30180 ep 1 loss 0.1531 0.077s/step eta 37min
+step 1200/30180 ep 1 loss 0.2038 0.077s/step eta 37min
+step 1400/30180 ep 1 loss 0.0304 0.077s/step eta 37min
+[dev] step 1509: vuln F1 0.8786 MAT F1 0.8985 mean 0.8885 thr [0.41, 0.79]
+step 1600/30180 ep 1 loss 0.1509 0.087s/step eta 41min
+step 1800/30180 ep 1 loss 0.1484 0.086s/step eta 41min
+step 2000/30180 ep 1 loss 0.0537 0.084s/step eta 40min
+step 2200/30180 ep 1 loss 0.1286 0.084s/step eta 39min
+step 2400/30180 ep 1 loss 0.0680 0.083s/step eta 38min
+step 2600/30180 ep 1 loss 0.1693 0.082s/step eta 38min
+step 2800/30180 ep 1 loss 0.0753 0.082s/step eta 37min
+step 3000/30180 ep 1 loss 0.1068 0.082s/step eta 37min
+[dev] step 3018: vuln F1 0.9081 MAT F1 0.9149 mean 0.9115 thr [0.56, 0.16]
+step 3200/30180 ep 1 loss 0.1264 0.087s/step eta 39min
+step 3400/30180 ep 1 loss 0.1030 0.086s/step eta 38min
+step 3600/30180 ep 1 loss 0.0454 0.086s/step eta 38min
+step 3800/30180 ep 1 loss 0.1112 0.085s/step eta 38min
+step 4000/30180 ep 1 loss 0.1760 0.085s/step eta 37min
+step 4200/30180 ep 1 loss 0.1026 0.085s/step eta 37min
+step 4400/30180 ep 1 loss 0.0934 0.084s/step eta 36min
+[dev] step 4527: vuln F1 0.9223 MAT F1 0.9165 mean 0.9194 thr [0.48, 0.82]
+step 4600/30180 ep 1 loss 0.0228 0.088s/step eta 37min
+step 4800/30180 ep 1 loss 0.0699 0.087s/step eta 37min
+step 5000/30180 ep 1 loss 0.1275 0.087s/step eta 36min
+step 5200/30180 ep 1 loss 0.0690 0.086s/step eta 36min
+step 5400/30180 ep 1 loss 0.0804 0.086s/step eta 36min
+step 5600/30180 ep 1 loss 0.1038 0.086s/step eta 35min
+step 5800/30180 ep 1 loss 0.1102 0.085s/step eta 35min
+step 6000/30180 ep 1 loss 0.0518 0.085s/step eta 34min
+[dev] step 6036: vuln F1 0.9280 MAT F1 0.9210 mean 0.9245 thr [0.61, 0.98]
+step 6200/30180 ep 2 loss 0.0935 0.087s/step eta 35min
+step 6400/30180 ep 2 loss 0.0306 0.087s/step eta 34min
+step 6600/30180 ep 2 loss 0.0739 0.086s/step eta 34min
+step 6800/30180 ep 2 loss 0.0235 0.086s/step eta 34min
+step 7000/30180 ep 2 loss 0.0333 0.086s/step eta 33min
+step 7200/30180 ep 2 loss 0.0053 0.085s/step eta 33min
+step 7400/30180 ep 2 loss 0.0174 0.085s/step eta 32min
+[dev] step 7545: vuln F1 0.9329 MAT F1 0.9196 mean 0.9262 thr [0.5, 0.88]
+step 7600/30180 ep 2 loss 0.0786 0.088s/step eta 33min
+step 7800/30180 ep 2 loss 0.0488 0.088s/step eta 33min
+step 8000/30180 ep 2 loss 0.0764 0.087s/step eta 32min
+step 8200/30180 ep 2 loss 0.0801 0.087s/step eta 32min
+step 8400/30180 ep 2 loss 0.1143 0.087s/step eta 32min
+step 8600/30180 ep 2 loss 0.0336 0.087s/step eta 31min
+step 8800/30180 ep 2 loss 0.1763 0.087s/step eta 31min
+step 9000/30180 ep 2 loss 0.1065 0.087s/step eta 31min
+[dev] step 9054: vuln F1 0.9369 MAT F1 0.9154 mean 0.9261 thr [0.57, 0.47]
+step 9200/30180 ep 2 loss 0.0161 0.088s/step eta 31min
+step 9400/30180 ep 2 loss 0.0663 0.088s/step eta 30min
+step 9600/30180 ep 2 loss 0.0166 0.088s/step eta 30min
+step 9800/30180 ep 2 loss 0.2030 0.088s/step eta 30min
+step 10000/30180 ep 2 loss 0.0557 0.087s/step eta 29min
+step 10200/30180 ep 2 loss 0.1920 0.087s/step eta 29min
+step 10400/30180 ep 2 loss 0.0048 0.087s/step eta 29min
+[dev] step 10563: vuln F1 0.9380 MAT F1 0.9196 mean 0.9288 thr [0.51, 0.56]
+step 10600/30180 ep 2 loss 0.0422 0.088s/step eta 29min
+step 10800/30180 ep 2 loss 0.0837 0.088s/step eta 28min
+step 11000/30180 ep 2 loss 0.1318 0.088s/step eta 28min
+step 11200/30180 ep 2 loss 0.0236 0.088s/step eta 28min
+step 11400/30180 ep 2 loss 0.0298 0.087s/step eta 27min
+step 11600/30180 ep 2 loss 0.0051 0.087s/step eta 27min
+step 11800/30180 ep 2 loss 0.0062 0.087s/step eta 27min
+step 12000/30180 ep 2 loss 0.0707 0.087s/step eta 26min
+[dev] step 12072: vuln F1 0.9399 MAT F1 0.9196 mean 0.9297 thr [0.52, 0.88]
+step 12200/30180 ep 3 loss 0.0674 0.088s/step eta 26min
+step 12400/30180 ep 3 loss 0.1080 0.088s/step eta 26min
+step 12600/30180 ep 3 loss 0.0756 0.088s/step eta 26min
+step 12800/30180 ep 3 loss 0.0216 0.087s/step eta 25min
+step 13000/30180 ep 3 loss 0.0257 0.087s/step eta 25min
+step 13200/30180 ep 3 loss 0.0188 0.087s/step eta 25min
+step 13400/30180 ep 3 loss 0.0138 0.087s/step eta 24min
+[dev] step 13581: vuln F1 0.9426 MAT F1 0.9196 mean 0.9311 thr [0.75, 0.75]
+step 13600/30180 ep 3 loss 0.0726 0.088s/step eta 24min
+step 13800/30180 ep 3 loss 0.0124 0.088s/step eta 24min
+step 14000/30180 ep 3 loss 0.0018 0.088s/step eta 24min
+step 14200/30180 ep 3 loss 0.0025 0.088s/step eta 23min
+step 14400/30180 ep 3 loss 0.0128 0.088s/step eta 23min
+step 14600/30180 ep 3 loss 0.0224 0.087s/step eta 23min
+step 14800/30180 ep 3 loss 0.0792 0.087s/step eta 22min
+step 15000/30180 ep 3 loss 0.0991 0.087s/step eta 22min
+[dev] step 15090: vuln F1 0.9427 MAT F1 0.9196 mean 0.9312 thr [0.6, 0.98]
+step 15200/30180 ep 3 loss 0.1114 0.088s/step eta 22min
+step 15400/30180 ep 3 loss 0.0169 0.088s/step eta 22min
+step 15600/30180 ep 3 loss 0.0352 0.088s/step eta 21min
+step 15800/30180 ep 3 loss 0.0641 0.088s/step eta 21min
+step 16000/30180 ep 3 loss 0.0096 0.088s/step eta 21min
+step 16200/30180 ep 3 loss 0.0040 0.087s/step eta 20min
+step 16400/30180 ep 3 loss 0.0566 0.087s/step eta 20min
+[dev] step 16599: vuln F1 0.9425 MAT F1 0.9168 mean 0.9296 thr [0.57, 0.62]
+step 16600/30180 ep 3 loss 0.0219 0.088s/step eta 20min
+step 16800/30180 ep 3 loss 0.0584 0.088s/step eta 20min
+step 17000/30180 ep 3 loss 0.0685 0.088s/step eta 19min
+step 17200/30180 ep 3 loss 0.0023 0.088s/step eta 19min
+step 17400/30180 ep 3 loss 0.0274 0.088s/step eta 19min
+step 17600/30180 ep 3 loss 0.0031 0.087s/step eta 18min
+step 17800/30180 ep 3 loss 0.0189 0.087s/step eta 18min
+step 18000/30180 ep 3 loss 0.0017 0.087s/step eta 18min
+[dev] step 18108: vuln F1 0.9435 MAT F1 0.9196 mean 0.9315 thr [0.58, 0.79]
+step 18200/30180 ep 4 loss 0.0882 0.088s/step eta 18min
+step 18400/30180 ep 4 loss 0.0019 0.088s/step eta 17min
+step 18600/30180 ep 4 loss 0.0074 0.088s/step eta 17min
+step 18800/30180 ep 4 loss 0.0017 0.088s/step eta 17min
+step 19000/30180 ep 4 loss 0.0037 0.088s/step eta 16min
+step 19200/30180 ep 4 loss 0.0026 0.088s/step eta 16min
+step 19400/30180 ep 4 loss 0.0722 0.088s/step eta 16min
+step 19600/30180 ep 4 loss 0.0045 0.088s/step eta 15min
+[dev] step 19617: vuln F1 0.9440 MAT F1 0.9196 mean 0.9318 thr [0.64, 0.95]
+step 19800/30180 ep 4 loss 0.0184 0.089s/step eta 15min
+step 20000/30180 ep 4 loss 0.0016 0.089s/step eta 15min
+step 20200/30180 ep 4 loss 0.0381 0.089s/step eta 15min
+step 20400/30180 ep 4 loss 0.0196 0.088s/step eta 14min
+step 20600/30180 ep 4 loss 0.0284 0.088s/step eta 14min
+step 20800/30180 ep 4 loss 0.0273 0.088s/step eta 14min
+step 21000/30180 ep 4 loss 0.0016 0.088s/step eta 13min
+[dev] step 21126: vuln F1 0.9417 MAT F1 0.9210 mean 0.9314 thr [0.88, 0.94]
+step 21200/30180 ep 4 loss 0.0626 0.089s/step eta 13min
+step 21400/30180 ep 4 loss 0.0268 0.089s/step eta 13min
+step 21600/30180 ep 4 loss 0.0573 0.089s/step eta 13min
+step 21800/30180 ep 4 loss 0.0036 0.089s/step eta 12min
+step 22000/30180 ep 4 loss 0.0050 0.088s/step eta 12min
+step 22200/30180 ep 4 loss 0.0065 0.088s/step eta 12min
+step 22400/30180 ep 4 loss 0.0069 0.088s/step eta 11min
+step 22600/30180 ep 4 loss 0.0157 0.088s/step eta 11min
+[dev] step 22635: vuln F1 0.9415 MAT F1 0.9182 mean 0.9298 thr [0.5, 0.97]
+step 22800/30180 ep 4 loss 0.0112 0.089s/step eta 11min
+step 23000/30180 ep 4 loss 0.0253 0.089s/step eta 11min
+step 23200/30180 ep 4 loss 0.0057 0.089s/step eta 10min
+step 23400/30180 ep 4 loss 0.1022 0.088s/step eta 10min
+step 23600/30180 ep 4 loss 0.0163 0.088s/step eta 10min
+step 23800/30180 ep 4 loss 0.1077 0.088s/step eta 9min
+step 24000/30180 ep 4 loss 0.0054 0.088s/step eta 9min
+[dev] step 24144: vuln F1 0.9449 MAT F1 0.9210 mean 0.9329 thr [0.68, 0.97]
+step 24200/30180 ep 5 loss 0.0024 0.089s/step eta 9min
+step 24400/30180 ep 5 loss 0.0006 0.089s/step eta 9min
+step 24600/30180 ep 5 loss 0.0006 0.089s/step eta 8min
+step 24800/30180 ep 5 loss 0.0566 0.089s/step eta 8min
+step 25000/30180 ep 5 loss 0.0025 0.088s/step eta 8min
+step 25200/30180 ep 5 loss 0.0345 0.088s/step eta 7min
+step 25400/30180 ep 5 loss 0.0321 0.088s/step eta 7min
+step 25600/30180 ep 5 loss 0.0043 0.088s/step eta 7min
+[dev] step 25653: vuln F1 0.9446 MAT F1 0.9196 mean 0.9321 thr [0.78, 0.92]
+step 25800/30180 ep 5 loss 0.0001 0.089s/step eta 6min
+step 26000/30180 ep 5 loss 0.0211 0.089s/step eta 6min
+step 26200/30180 ep 5 loss 0.0049 0.089s/step eta 6min
+step 26400/30180 ep 5 loss 0.0129 0.089s/step eta 6min
+step 26600/30180 ep 5 loss 0.0533 0.088s/step eta 5min
+step 26800/30180 ep 5 loss 0.0006 0.088s/step eta 5min
+step 27000/30180 ep 5 loss 0.0005 0.088s/step eta 5min
+[dev] step 27162: vuln F1 0.9435 MAT F1 0.9182 mean 0.9308 thr [0.43, 0.97]
+step 27200/30180 ep 5 loss 0.0062 0.089s/step eta 4min
+step 27400/30180 ep 5 loss 0.0004 0.089s/step eta 4min
+step 27600/30180 ep 5 loss 0.0167 0.089s/step eta 4min
+step 27800/30180 ep 5 loss 0.0012 0.088s/step eta 4min
+step 28000/30180 ep 5 loss 0.0007 0.088s/step eta 3min
+step 28200/30180 ep 5 loss 0.0004 0.088s/step eta 3min
+step 28400/30180 ep 5 loss 0.0182 0.088s/step eta 3min
+step 28600/30180 ep 5 loss 0.0019 0.088s/step eta 2min
+[dev] step 28671: vuln F1 0.9438 MAT F1 0.9196 mean 0.9317 thr [0.61, 0.95]
+step 28800/30180 ep 5 loss 0.0026 0.089s/step eta 2min
+step 29000/30180 ep 5 loss 0.0176 0.089s/step eta 2min
+step 29200/30180 ep 5 loss 0.0014 0.089s/step eta 1min
+step 29400/30180 ep 5 loss 0.0438 0.089s/step eta 1min
+step 29600/30180 ep 5 loss 0.0049 0.088s/step eta 1min
+step 29800/30180 ep 5 loss 0.0038 0.088s/step eta 1min
+step 30000/30180 ep 5 loss 0.0694 0.088s/step eta 0min
+[dev] step 30180: vuln F1 0.9446 MAT F1 0.9198 mean 0.9322 thr [0.49, 0.88]
+training done (44.6 min this session), best dev mean F1 0.9329
+thresholds [0.68, 0.97] | PaddingRobust/PackedT5 vs plain (fp32, padded to 512): max |dlogit| = 1.67e-05
+dev:
+               accuracy  precision  recall      f1
+Vulnerability    0.9641     0.9534  0.9363  0.9448
+MAT              0.9976     0.9967  0.8559  0.9210
+Average          0.9808     0.9751  0.8961  0.9329
+validation (public test split):
+               accuracy  precision  recall      f1
+Vulnerability    0.9627     0.9478  0.9379  0.9428
+MAT              0.9979     0.9933  0.8792  0.9328
+Average          0.9803     0.9706  0.9086  0.9378
+exported -> /content/drive/MyDrive/nlbse27_runs/final/L4_pretrained_s0/export
+== L4_pretrained_s0 done: dev mean F1 0.9329 | validation mean F1 0.9378

@@ -1,0 +1,8 @@
+== f9 (2026-11-26 01:00) ==
+Tesla T4 14.6 GiB
+device cuda | amp torch.float16 | torch 2.14.1+cu130
+on a T4: True | runtime used for the score: measured
+7 runs: ['L4_pretrained_s0', 'L4_prune_f1024_h4_s0', 'L4_prune_f1024_h8_s0', 'L4_prune_f512_h4_s0', 'L4_prune_f512_h4_skd_s0', 'L4_prune_f512_h6_s0', 'L4_prune_f512_h8_s0']
+train=193127 dev=21459 validation(test)=30655 | positive rate (train) [0.3279 0.0165]
+L4_pretrained_s0         dev 0.9329 val 0.9378 eq 1.7e-05 | packed:sorted600 26.7s 124,667 GF | packed:max600 33.4s 125,712 GF | robust:sorted600 21.4s 116,650 GF
+L4_prune_f1024_h4_s0     dev 0.9310 val 0.9302 eq 6.7e-06 | packed:sorted600 16.6s 62,362 GF | packed:max600 22.9s 62,884 GF | robust:sorted600 14.0s 58,354 GF
