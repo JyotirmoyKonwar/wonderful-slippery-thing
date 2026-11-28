@@ -155,7 +155,7 @@ over 200 random training batches $b$ of 32 functions. Each block keeps its $f$ b
 
 % =====================================================================
 \section{Experimental Setup}
-We hold out 10\% of the training split as a dev split (\num{21459} functions, stratified on the joint label) and train on the other \num{193127}. All checkpoint, threshold and configuration choices use dev only; each model is scored once on the validation split, which is never used for training or tuning. We use AdamW, batch size 32, learning rates of $10^{-4}$ (encoder), $5\cdot10^{-4}$ (new embeddings) and $10^{-3}$ (head), weight decay 0.01, 6\% warm-up then linear decay, gradient clipping at 1.0, fp16, length-grouped batches and inputs of at most 512 tokens. L4 trains for 5 epochs (45\,min on a Colab T4) and recovery for 3 (22\,min). We evaluate on dev four times per epoch and keep the best checkpoint. Timing follows the official notebook (batches of 600, fp16, profiler over 10 forward passes); all our models were timed in one run on a Kaggle Tesla T4.
+We hold out 10\% of the training split as a dev split (\num{21459} functions, stratified on the joint label) and train on the other \num{193127}. All checkpoint, threshold and configuration choices use dev only; each model is scored once on the validation split, which is never used for training or tuning. We use AdamW, batch size 32, learning rates of $10^{-4}$ (encoder), $5\cdot10^{-4}$ (new embeddings) and $10^{-3}$ (head), weight decay 0.01, 6\% warm-up then linear decay, gradient clipping at 1.0, fp16, length-grouped batches and inputs of at most 512 tokens. L4 trains for 5 epochs (45\,min on a Colab T4) and recovery for 3 (22\,min). We evaluate on dev four times per epoch and keep the best checkpoint. Timing follows the official notebook (batches of 600, fp16, profiler over 10 forward passes); all our models except those marked $^\dagger$ were timed in one run on a Kaggle Tesla T4.
 
 % =====================================================================
 \section{Results}
@@ -231,10 +231,10 @@ L4 parent (3 seeds) & 29.2M & 117k & .9331{\scriptsize$\pm$.0013} & .9368 & .950
 \tool{} compresses CodeT5-small to 22.9M parameters with a domain tokenizer, depth pruning and feed-forward width pruning. It keeps its parent's F1 at half the compute, and the submitted checkpoint scores 0.9549 on the validation split, against 0.730 for the baseline. Its remaining errors sit in noisily labelled projects and in SATD comments the input lacks, so further F1 gains are likely to be small; further cost cuts would have to remove attention heads, which costs F1. One caveat applies: dev chose both thresholds and configuration, so small dev differences are optimistic.
 
 \section*{Code Availability}
-Code, executed notebooks and documentation are available in \href{https://github.com/JyotirmoyKonwar/SlimT5}{github.com/JyotirmoyKonwar/SlimT5}. It includes a notebook for rerunning the pipeline on a T4. The released model consists of a standard \texttt{T5EncoderModel}, head weights, tokenizer and thresholds.
+Code, executed notebooks and documentation are available at \href{https://github.com/JyotirmoyKonwar/SlimT5}{github.com/JyotirmoyKonwar/SlimT5}. It includes a notebook for rerunning the pipeline on a T4. The released model, at \href{https://huggingface.co/Jyo-K/SlimT5}{huggingface.co/Jyo-K/SlimT5}, consists of a standard \texttt{T5EncoderModel}, head weights, tokenizer and thresholds.
 
 \section*{Acknowledgment}
-Experiments were run on NVIDIA Tesla T4 GPUs provided by Google Colab and Kaggle. We used AI, to help write and debug experiment code, edit text in this paper. The authors reviewed and verified all AI-assisted output and take full responsibility for the content.
+Experiments were run on NVIDIA Tesla T4 GPUs provided by Google Colab and Kaggle. We used Claude (Anthropic), a generative AI assistant, to help write and debug experiment code and to edit the text of this paper. The authors reviewed and verified all AI-assisted output and take full responsibility for the content.
 
 \begin{thebibliography}{00}\scriptsize
 \bibitem{nlbse2027} M.~Mock, T.~Borsani, B.~Russo, F.~Santos, J.~Penney, P.~Valenzuela-Toledo, T.~Kehrer, and S.~Panichella, ``The NLBSE'27 tool competition and challenge,'' in \emph{Proc. NLBSE'27}, 2027.
