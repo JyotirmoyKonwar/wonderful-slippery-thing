@@ -1,0 +1,20 @@
+{
+  "name": "L4_prune_f1024_h8_s0",
+  "config": "L4_prune_f1024_h8",
+  "layers": 4,
+  "init": "prune",
+  "kd": false,
+  "self_kd": false,
+  "seed": 0,
+  "max_len": 512,
+  "d_ff": 1024,
+  "num_heads": 8,
+  "thresholds": [
+    0.94,
+    0.95
+  ],
+  "normalize_whitespace": true,
+  "chunk_tokens": 32768,
+  "max_rows": 1024,
+  "bin_width": 32
+}

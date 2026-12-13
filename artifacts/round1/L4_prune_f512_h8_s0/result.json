@@ -1,0 +1,77 @@
+{
+  "name": "L4_prune_f512_h8_s0",
+  "config": "L4_prune_f512_h8",
+  "layers": 4,
+  "init": "prune",
+  "kd": false,
+  "self_kd": false,
+  "seed": 0,
+  "max_len": 512,
+  "d_ff": 512,
+  "num_heads": 8,
+  "thresholds": [
+    0.7,
+    0.77
+  ],
+  "normalize_whitespace": true,
+  "chunk_tokens": 32768,
+  "max_rows": 1024,
+  "bin_width": 32,
+  "best_step": 16599,
+  "epochs": 3,
+  "lr": [
+    5e-05,
+    0.0005,
+    0.00025
+  ],
+  "dev": {
+    "Vulnerability": {
+      "accuracy": 0.9619273964304021,
+      "precision": 0.9528315620905518,
+      "recall": 0.9299516908212561,
+      "f1": 0.9412526066009923
+    },
+    "MAT": {
+      "accuracy": 0.9978097767836339,
+      "precision": 0.9935691318327974,
+      "recall": 0.8728813559322034,
+      "f1": 0.9293233082706767
+    },
+    "Average": {
+      "accuracy": 0.979868586607018,
+      "precision": 0.9732003469616746,
+      "recall": 0.9014165233767297,
+      "f1": 0.9352879574358345
+    }
+  },
+  "validation": {
+    "Vulnerability": {
+      "accuracy": 0.9611482629261132,
+      "precision": 0.9493863474997464,
+      "recall": 0.931157978511739,
+      "f1": 0.9401838179900558
+    },
+    "MAT": {
+      "accuracy": 0.9979774914369597,
+      "precision": 0.991130820399113,
+      "recall": 0.8851485148514852,
+      "f1": 0.9351464435146444
+    },
+    "Average": {
+      "accuracy": 0.9795628771815365,
+      "precision": 0.9702585839494298,
+      "recall": 0.908153246681612,
+      "f1": 0.93766513075235
+    }
+  },
+  "equivalence_max_abs_diff": 8.58306884765625e-06,
+  "train_minutes": 21.806044526894887,
+  "params_m": 22.944002,
+  "hardware": {
+    "gpu": "Tesla T4",
+    "cpu": "x86_64",
+    "n_cpu": 2,
+    "torch": "2.14.1+cu130"
+  },
+  "smoke": false
+}
